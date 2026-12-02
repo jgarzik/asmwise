@@ -69,8 +69,9 @@ bool match_operand(OpClass cls, const mir::MirOperand<X86_64>& op,
         },
         [&](const mir::ImmOp& im) -> bool {
             if (!im.symbol.empty()) {
-                return cls == OpClass::imm64 || cls == OpClass::imm32 || cls == OpClass::imm32s ||
-                       cls == OpClass::rel32;
+                // Symbolic immediates require an explicit relocation (`imm64` Abs64 or `rel32` PC32);
+                // never match `imm32s`/`imm32` which would silently drop the relocation.
+                return cls == OpClass::imm64 || cls == OpClass::rel32;
             }
             int64_t v = im.value;
             switch (cls) {
@@ -94,18 +95,29 @@ bool match_operand(OpClass cls, const mir::MirOperand<X86_64>& op,
         [](const auto&) -> bool { return false; });
 }
 
-void emit_modrm_sib(ByteBuf& buf, uint8_t reg_field, const mir::MirOperand<X86_64>& rm_op,
-                    uint8_t& rex, std::vector<EncodedReloc>& relocs,
-                    uint8_t trailing_imm_bytes) {
+Result<void> emit_modrm_sib(ByteBuf& buf, uint8_t reg_field, const mir::MirOperand<X86_64>& rm_op,
+                            uint8_t& rex, std::vector<EncodedReloc>& relocs,
+                            uint8_t trailing_imm_bytes, SourceSpan span, DiagEngine& diag) {
     if (auto* pr = std::get_if<mir::PhysRegOp<X86_64>>(&rm_op)) {
         uint8_t hw = X86_64::reg_info(pr->reg).hw_id;
         if (hw >= 8) rex |= 0x41;  // REX.B
         if (needs_spl_rex(pr->reg)) rex |= 0x40;
         buf.emit_u8(static_cast<uint8_t>(0xC0u | ((reg_field & 7u) << 3) | (hw & 7u)));
-        return;
+        return {};
     }
 
     const auto& m = std::get<mir::MemOp<X86_64>>(rm_op);
+
+    if (!fits_signed<32>(m.disp)) {
+        return unexpected(diag.error(
+            gen::diag_id(gen::DiagCode::E0701), span,
+            std::format("x86-64 memory displacement {} exceeds signed 32-bit range", m.disp)));
+    }
+    if (m.index.has_value() && *m.index == Reg::RSP) {
+        return unexpected(diag.error(
+            gen::diag_id(gen::DiagCode::E0700), span,
+            "rsp cannot be used as an x86-64 SIB index register"));
+    }
 
     // RIP-relative symbol `[rip + sym]` or bare `[sym]`
     if (m.rip_rel || (!m.base.has_value() && !m.index.has_value() && !m.symbol.empty())) {
@@ -115,7 +127,7 @@ void emit_modrm_sib(ByteBuf& buf, uint8_t reg_field, const mir::MirOperand<X86_6
         relocs.push_back(EncodedReloc{
             rel_off, RelocKind::PC32, m.symbol, m.disp - 4 - trailing_imm_bytes,
         });
-        return;
+        return {};
     }
 
     // Pure displacement `[disp32]` (uses SIB mod=00 rm=4, index=4, base=5)
@@ -123,7 +135,7 @@ void emit_modrm_sib(ByteBuf& buf, uint8_t reg_field, const mir::MirOperand<X86_6
         buf.emit_u8(static_cast<uint8_t>(((reg_field & 7u) << 3) | 4u));
         buf.emit_u8(0x25u);
         buf.emit_u32_le(static_cast<uint32_t>(m.disp));
-        return;
+        return {};
     }
 
     uint8_t base_hw = m.base.has_value() ? X86_64::reg_info(*m.base).hw_id : 5;
@@ -162,6 +174,7 @@ void emit_modrm_sib(ByteBuf& buf, uint8_t reg_field, const mir::MirOperand<X86_6
     } else if (mod == 2 || !m.base.has_value()) {
         buf.emit_u32_le(static_cast<uint32_t>(m.disp));
     }
+    return {};
 }
 
 }  // namespace
@@ -245,7 +258,10 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
             if (hw >= 8) rex |= 0x44u;  // REX.R
             if (needs_spl_rex(reg_op.reg)) rex |= 0x40u;
             emit_opcodes();
-            emit_modrm_sib(body, hw & 7u, inst.ops[0], rex, relocs, 0);
+            if (auto r = emit_modrm_sib(body, hw & 7u, inst.ops[0], rex, relocs, 0, inst.span, diag);
+                !r.has_value()) {
+                return unexpected(r.error());
+            }
             break;
         }
 
@@ -255,15 +271,22 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
             if (hw >= 8) rex |= 0x44u;  // REX.R
             if (needs_spl_rex(reg_op.reg)) rex |= 0x40u;
             emit_opcodes();
-            emit_modrm_sib(body, hw & 7u, inst.ops[1], rex, relocs, 0);
+            if (auto r = emit_modrm_sib(body, hw & 7u, inst.ops[1], rex, relocs, 0, inst.span, diag);
+                !r.has_value()) {
+                return unexpected(r.error());
+            }
             break;
         }
 
         case EncKind::MI: {
             emit_opcodes();
             uint8_t ext = static_cast<uint8_t>(matched->modrm_ext >= 0 ? matched->modrm_ext : 0);
-            emit_modrm_sib(body, ext, inst.ops[0], rex, relocs,
-                           static_cast<uint8_t>(matched->imm_bits / 8));
+            if (auto r = emit_modrm_sib(body, ext, inst.ops[0], rex, relocs,
+                                        static_cast<uint8_t>(matched->imm_bits / 8),
+                                        inst.span, diag);
+                !r.has_value()) {
+                return unexpected(r.error());
+            }
             emit_imm(inst.ops[1], matched->imm_bits);
             break;
         }
@@ -272,7 +295,10 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
         case EncKind::MC: {
             emit_opcodes();
             uint8_t ext = static_cast<uint8_t>(matched->modrm_ext >= 0 ? matched->modrm_ext : 0);
-            emit_modrm_sib(body, ext, inst.ops[0], rex, relocs, 0);
+            if (auto r = emit_modrm_sib(body, ext, inst.ops[0], rex, relocs, 0, inst.span, diag);
+                !r.has_value()) {
+                return unexpected(r.error());
+            }
             break;
         }
 
@@ -281,8 +307,12 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
             uint8_t hw = X86_64::reg_info(reg_op.reg).hw_id;
             if (hw >= 8) rex |= 0x44u;
             emit_opcodes();
-            emit_modrm_sib(body, hw & 7u, inst.ops[1], rex, relocs,
-                           static_cast<uint8_t>(matched->imm_bits / 8));
+            if (auto r = emit_modrm_sib(body, hw & 7u, inst.ops[1], rex, relocs,
+                                        static_cast<uint8_t>(matched->imm_bits / 8),
+                                        inst.span, diag);
+                !r.has_value()) {
+                return unexpected(r.error());
+            }
             emit_imm(inst.ops[2], matched->imm_bits);
             break;
         }
@@ -324,6 +354,22 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
                 }
             }
             break;
+        }
+    }
+
+    // Reject x86-64 architectural conflict: high-byte registers (ah/bh/ch/dh) cannot be encoded
+    // in any instruction that requires a REX prefix (e.g., alongside sil/dil/r8-r15).
+    if (rex != 0) {
+        for (const auto& op : inst.ops) {
+            if (auto* pr = std::get_if<mir::PhysRegOp<X86_64>>(&op)) {
+                if (X86_64::reg_info(pr->reg).bank == RegBank::GprHigh8) {
+                    return unexpected(diag.error(
+                        gen::diag_id(gen::DiagCode::E0700), inst.span,
+                        std::format("cannot encode high-byte register '{}' in instruction '{}' "
+                                    "requiring a REX prefix",
+                                    X86_64::reg_info(pr->reg).name, inst.mnemonic)));
+                }
+            }
         }
     }
 

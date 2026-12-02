@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,19 +90,28 @@ private:
 class SourceManager {
 public:
     FileId add_file(std::string path, std::string content) {
-        return files_.emplace(std::move(path), std::move(content));
+        FileId id{static_cast<uint32_t>(files_.size())};
+        files_.emplace_back(std::move(path), std::move(content));
+        return id;
     }
 
-    [[nodiscard]] const SourceFile& file(FileId id) const noexcept { return files_[id]; }
-    [[nodiscard]] uint32_t file_count() const noexcept { return files_.size(); }
+    [[nodiscard]] const SourceFile& file(FileId id) const noexcept {
+        assert(id.raw < files_.size());
+        return files_[id.raw];
+    }
+    [[nodiscard]] uint32_t file_count() const noexcept {
+        return static_cast<uint32_t>(files_.size());
+    }
 
     [[nodiscard]] LineCol line_col(SourceSpan span) const noexcept {
         if (!span.is_valid()) return {};
-        return files_[span.file].line_col(span.offset);
+        return files_[span.file.raw].line_col(span.offset);
     }
 
 private:
-    Arena<SourceFile, FileId> files_;
+    // Use std::deque for reference/pointer stability across multi-file imports
+    // (small SSO std::string buffers would otherwise invalidate string_views on vector growth).
+    std::deque<SourceFile> files_;
 };
 
 }  // namespace aw

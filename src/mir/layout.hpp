@@ -77,11 +77,18 @@ template <arch::TargetArch Arch>
         uint64_t fn_start = out.text_bytes.size();
         std::unordered_map<std::string, uint64_t> label_offsets;
 
-        // Track per-instruction short-branch preference for x86-64 relaxation
-        struct InstKey { uint32_t b; uint32_t i; };
+        // Track per-instruction short-branch preference and previous encoded length for x86-64 relaxation.
+        // Note: `call` has no rel8 form on x86-64 (always 5 bytes: E8 disp32).
         std::vector<std::vector<bool>> use_short(fn.blocks.size());
+        std::vector<std::vector<uint64_t>> prev_len(fn.blocks.size());
         for (std::size_t b = 0; b < fn.blocks.size(); ++b) {
-            use_short[b].assign(fn.blocks[b].insts.size(), true);
+            use_short[b].resize(fn.blocks[b].insts.size(), true);
+            prev_len[b].assign(fn.blocks[b].insts.size(), 0);
+            for (std::size_t ii = 0; ii < fn.blocks[b].insts.size(); ++ii) {
+                if (fn.blocks[b].insts[ii].mnemonic == "call") {
+                    use_short[b][ii] = false;
+                }
+            }
         }
 
         // Fixpoint layout loop (converges in 2-3 iterations for x86-64, 2 for aarch64)
@@ -128,15 +135,21 @@ template <arch::TargetArch Arch>
                         if (auto* lbl = std::get_if<LabelOp>(&op)) {
                             if (auto it = label_offsets.find(lbl->name); it != label_offsets.end()) {
                                 if constexpr (std::is_same_v<Arch, arch::X86_64>) {
-                                    // Estimate end of instruction for displacement
-                                    uint64_t est_len = use_short[b][ii] ? 2 : (inst.mnemonic == "jmp" ? 5 : 6);
+                                    auto default_len = [&](bool is_short) -> uint64_t {
+                                        if (inst.mnemonic == "call") return 5;
+                                        if (is_short) return 2;
+                                        return (inst.mnemonic == "jmp") ? 5 : 6;
+                                    };
+                                    uint64_t est_len = prev_len[b][ii] > 0
+                                                           ? prev_len[b][ii]
+                                                           : default_len(use_short[b][ii]);
                                     int64_t d = static_cast<int64_t>(it->second) -
                                                 static_cast<int64_t>(inst_off + est_len);
                                     if (use_short[b][ii] && !fits_signed<8>(d)) {
                                         use_short[b][ii] = false;
                                         changed = true;
+                                        est_len = default_len(false);
                                     }
-                                    est_len = use_short[b][ii] ? 2 : (inst.mnemonic == "jmp" ? 5 : 6);
                                     local_disp = static_cast<int64_t>(it->second) -
                                                  static_cast<int64_t>(inst_off + est_len);
                                 } else {
@@ -151,6 +164,10 @@ template <arch::TargetArch Arch>
                     if constexpr (std::is_same_v<Arch, arch::X86_64>) {
                         auto enc = arch::x86_64::encode_inst(inst, diag, local_disp, use_short[b][ii]);
                         if (!enc.has_value()) return unexpected(enc.error());
+                        if (prev_len[b][ii] != enc->bytes.size()) {
+                            prev_len[b][ii] = enc->bytes.size();
+                            changed = true;
+                        }
                         for (const auto& r : enc->relocs) {
                             fn_relocs.push_back(obj::Relocation{
                                 fn_start + inst_off + r.offset,
@@ -189,16 +206,17 @@ template <arch::TargetArch Arch>
             }
 
             if (!changed && iter > 0) {
-                // Validate that no local `.label` escaped unresolved
-                for (const auto& r : fn_relocs) {
-                    if (!r.symbol.empty() && r.symbol[0] == '.') {
-                        return unexpected(diag.error(
-                            gen::diag_id(gen::DiagCode::E0702), fn.span,
-                            std::format("unresolved local label '{}' in function '{}'",
-                                        r.symbol, fn.name)));
-                    }
-                }
                 break;
+            }
+        }
+
+        // Always validate that no local `.label` escaped unresolved after layout convergence.
+        for (const auto& r : fn_relocs) {
+            if (!r.symbol.empty() && r.symbol[0] == '.') {
+                return unexpected(diag.error(
+                    gen::diag_id(gen::DiagCode::E0702), fn.span,
+                    std::format("unresolved local label '{}' in function '{}'",
+                                r.symbol, fn.name)));
             }
         }
 

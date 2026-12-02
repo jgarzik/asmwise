@@ -629,6 +629,15 @@ struct LowerState {
                     emit(std::move(mi));
                     return true;
                 }
+                if (auto* vr = std::get_if<VRegOp>(&ops[0])) {
+                    VRegOp v32{vr->id, 32};
+                    MirInst<Arch> mi;
+                    mi.mnemonic = "xor";
+                    mi.ops = {v32, v32};
+                    mi.span = span;
+                    emit(std::move(mi));
+                    return true;
+                }
             }
             if (is.mnemonic == "zero.noflags" && ops.size() == 1) {
                 if (auto* pr = std::get_if<PhysRegOp<Arch>>(&ops[0])) {
@@ -636,6 +645,14 @@ struct LowerState {
                     MirInst<Arch> mi;
                     mi.mnemonic = "mov";
                     mi.ops = {PhysRegOp<Arch>{r32}, ImmOp{0, {}}};
+                    mi.span = span;
+                    emit(std::move(mi));
+                    return true;
+                }
+                if (auto* vr = std::get_if<VRegOp>(&ops[0])) {
+                    MirInst<Arch> mi;
+                    mi.mnemonic = "mov";
+                    mi.ops = {VRegOp{vr->id, 32}, ImmOp{0, {}}};
                     mi.span = span;
                     emit(std::move(mi));
                     return true;
@@ -734,6 +751,15 @@ struct LowerState {
             if ((is.mnemonic == "zero" || is.mnemonic == "zero.noflags") && ops.size() == 1) {
                 if (auto* pr = std::get_if<PhysRegOp<Arch>>(&ops[0])) {
                     Reg zr = (Arch::reg_info(pr->reg).bits == 32) ? Reg::WZR : Reg::XZR;
+                    MirInst<Arch> m;
+                    m.mnemonic = "mov";
+                    m.ops = {ops[0], PhysRegOp<Arch>{zr}};
+                    m.span = span;
+                    emit(std::move(m));
+                    return true;
+                }
+                if (auto* vr = std::get_if<VRegOp>(&ops[0])) {
+                    Reg zr = (vr->bits == 32) ? Reg::WZR : Reg::XZR;
                     MirInst<Arch> m;
                     m.mnemonic = "mov";
                     m.ops = {ops[0], PhysRegOp<Arch>{zr}};
@@ -840,47 +866,140 @@ struct LowerState {
                 moves.push_back(MovePair{dst, *src});
             }
 
-            // Detect and resolve 2-cycles (e.g. `call f(rsi, rdi)` -> `xchg rdi, rsi`) safely!
+            // General topological parallel-move scheduler: handles chains (`call f(rax, rdi)`),
+            // memory operands reading arg regs (`call f(rax, [rdi+8])`), 2-cycles (`xchg`), and
+            // arbitrary k-cycles (breaking cycles via caller-saved scratch R11 / X16).
+            auto op_reads_unit = [](const MirOperand<Arch>& op, arch::UnitMask u) -> bool {
+                if (auto* pr = std::get_if<PhysRegOp<Arch>>(&op)) {
+                    return Arch::reg_unit_mask(pr->reg).intersects(u);
+                }
+                if (auto* m = std::get_if<MemOp<Arch>>(&op)) {
+                    if (m->base.has_value() && Arch::reg_unit_mask(*m->base).intersects(u)) {
+                        return true;
+                    }
+                    if (m->index.has_value() && Arch::reg_unit_mask(*m->index).intersects(u)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto replace_src_unit = [](MirOperand<Arch>& op, arch::UnitMask u,
+                                       typename Arch::Reg repl) {
+                if (auto* pr = std::get_if<PhysRegOp<Arch>>(&op)) {
+                    if (Arch::reg_unit_mask(pr->reg).intersects(u)) {
+                        uint16_t bits = Arch::reg_info(pr->reg).bits;
+                        pr->reg = Arch::subreg(repl, bits).value_or(repl);
+                    }
+                } else if (auto* m = std::get_if<MemOp<Arch>>(&op)) {
+                    if (m->base.has_value() && Arch::reg_unit_mask(*m->base).intersects(u)) {
+                        m->base = repl;
+                    }
+                    if (m->index.has_value() && Arch::reg_unit_mask(*m->index).intersects(u)) {
+                        m->index = repl;
+                    }
+                }
+            };
+
             std::vector<bool> done(moves.size(), false);
-            for (std::size_t i = 0; i < moves.size(); ++i) {
-                if (done[i]) continue;
-                auto* src_i = std::get_if<PhysRegOp<Arch>>(&moves[i].src);
-                if (src_i) {
-                    for (std::size_t j = i + 1; j < moves.size(); ++j) {
-                        if (done[j]) continue;
-                        auto* src_j = std::get_if<PhysRegOp<Arch>>(&moves[j].src);
-                        if (src_j && src_i->reg == moves[j].dst && src_j->reg == moves[i].dst) {
-                            if constexpr (std::is_same_v<Arch, arch::X86_64>) {
-                                MirInst<Arch> x;
-                                x.mnemonic = "xchg";
-                                x.ops = {PhysRegOp<Arch>{moves[i].dst}, PhysRegOp<Arch>{moves[j].dst}};
-                                x.span = span;
-                                emit(std::move(x));
-                            } else {
-                                using Reg = gen::aarch64::Reg;
-                                MirInst<Arch> m1, m2, m3;
-                                m1.mnemonic = m2.mnemonic = m3.mnemonic = "mov";
-                                m1.ops = {PhysRegOp<Arch>{Reg::X16}, PhysRegOp<Arch>{moves[i].dst}};
-                                m2.ops = {PhysRegOp<Arch>{moves[i].dst}, PhysRegOp<Arch>{moves[j].dst}};
-                                m3.ops = {PhysRegOp<Arch>{moves[j].dst}, PhysRegOp<Arch>{Reg::X16}};
-                                m1.span = m2.span = m3.span = span;
-                                emit(std::move(m1));
-                                emit(std::move(m2));
-                                emit(std::move(m3));
-                            }
-                            done[i] = done[j] = true;
+            std::size_t remaining = moves.size();
+
+            while (remaining > 0) {
+                // 1. Emit any move whose destination is not read by any other pending move's source.
+                bool progress = false;
+                for (std::size_t i = 0; i < moves.size(); ++i) {
+                    if (done[i]) continue;
+                    arch::UnitMask dst_u = Arch::reg_unit_mask(moves[i].dst);
+                    bool blocked = false;
+                    for (std::size_t j = 0; j < moves.size(); ++j) {
+                        if (done[j] || j == i) continue;
+                        if (op_reads_unit(moves[j].src, dst_u)) {
+                            blocked = true;
                             break;
                         }
                     }
+                    if (!blocked) {
+                        MirInst<Arch> mv;
+                        mv.mnemonic = "mov";
+                        mv.ops = {PhysRegOp<Arch>{moves[i].dst}, moves[i].src};
+                        mv.span = span;
+                        emit(std::move(mv));
+                        done[i] = true;
+                        --remaining;
+                        progress = true;
+                    }
                 }
-            }
-            for (std::size_t i = 0; i < moves.size(); ++i) {
-                if (done[i]) continue;
-                MirInst<Arch> mv;
-                mv.mnemonic = "mov";
-                mv.ops = {PhysRegOp<Arch>{moves[i].dst}, moves[i].src};
-                mv.span = span;
-                emit(std::move(mv));
+                if (progress) continue;
+
+                // 2. Fast path on x86-64: pure 2-cycle with no external readers -> single `xchg`.
+                bool broke = false;
+                if constexpr (std::is_same_v<Arch, arch::X86_64>) {
+                    for (std::size_t i = 0; i < moves.size() && !broke; ++i) {
+                        if (done[i]) continue;
+                        auto* si = std::get_if<PhysRegOp<Arch>>(&moves[i].src);
+                        if (!si) continue;
+                        for (std::size_t j = i + 1; j < moves.size(); ++j) {
+                            if (done[j]) continue;
+                            auto* sj = std::get_if<PhysRegOp<Arch>>(&moves[j].src);
+                            if (!sj || si->reg != moves[j].dst || sj->reg != moves[i].dst) continue;
+                            arch::UnitMask ui = Arch::reg_unit_mask(moves[i].dst);
+                            arch::UnitMask uj = Arch::reg_unit_mask(moves[j].dst);
+                            bool other_reads = false;
+                            for (std::size_t k = 0; k < moves.size(); ++k) {
+                                if (done[k] || k == i || k == j) continue;
+                                if (op_reads_unit(moves[k].src, ui) ||
+                                    op_reads_unit(moves[k].src, uj)) {
+                                    other_reads = true;
+                                    break;
+                                }
+                            }
+                            if (!other_reads) {
+                                MirInst<Arch> x;
+                                x.mnemonic = "xchg";
+                                x.ops = {PhysRegOp<Arch>{moves[i].dst},
+                                         PhysRegOp<Arch>{moves[j].dst}};
+                                x.span = span;
+                                emit(std::move(x));
+                                done[i] = done[j] = true;
+                                remaining -= 2;
+                                broke = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (broke) continue;
+
+                // 3. General cycle breaker: save one pending move's dst into ABI scratch (R11/X16),
+                // rewrite all remaining references to that dst to read scratch, and emit the move.
+                typename Arch::Reg scratch{};
+                if constexpr (std::is_same_v<Arch, arch::X86_64>) {
+                    scratch = gen::x86_64::Reg::R11;
+                } else {
+                    scratch = gen::aarch64::Reg::X16;
+                }
+                for (std::size_t i = 0; i < moves.size(); ++i) {
+                    if (done[i]) continue;
+                    arch::UnitMask dst_u = Arch::reg_unit_mask(moves[i].dst);
+                    MirInst<Arch> save_s;
+                    save_s.mnemonic = "mov";
+                    save_s.ops = {PhysRegOp<Arch>{scratch}, PhysRegOp<Arch>{moves[i].dst}};
+                    save_s.span = span;
+                    emit(std::move(save_s));
+
+                    for (std::size_t j = 0; j < moves.size(); ++j) {
+                        if (done[j] || j == i) continue;
+                        replace_src_unit(moves[j].src, dst_u, scratch);
+                    }
+
+                    MirInst<Arch> mv;
+                    mv.mnemonic = "mov";
+                    mv.ops = {PhysRegOp<Arch>{moves[i].dst}, moves[i].src};
+                    mv.span = span;
+                    emit(std::move(mv));
+                    done[i] = true;
+                    --remaining;
+                    break;
+                }
             }
         }
 
@@ -897,6 +1016,22 @@ struct LowerState {
         cm.clobber_mask = abi_caller_saved_mask(call_abi);
         cm.clobber_flags = 0xFF;
         if (callee_fn) {
+            if (!callee_fn->clobbers.empty()) {
+                arch::UnitMask custom_clob;
+                uint8_t custom_flags = 0;
+                for (const auto& cl : callee_fn->clobbers) {
+                    if (cl == "caller_saved") {
+                        custom_clob |= abi_caller_saved_mask(call_abi);
+                        custom_flags = 0xFF;
+                    } else if (cl == "flags") {
+                        custom_flags = 0xFF;
+                    } else if (auto pr = Arch::parse_reg(cl)) {
+                        custom_clob |= Arch::reg_write_mask(*pr);
+                    }
+                }
+                cm.clobber_mask |= custom_clob;
+                cm.clobber_flags |= custom_flags;
+            }
             cm.must_check = callee_fn->must_check;
             cm.returns_owned = hir.types.is_owned(callee_fn->ret_type);
             if (!callee_fn->params.empty() && hir.types.is_consume(callee_fn->params[0].type)) {
@@ -907,8 +1042,16 @@ struct LowerState {
             cm.requires_lock = callee_fn->requires_lock;
             if (callee_fn->fails_pred.is_valid()) {
                 cm.fails_kind = "eq0";
-                if (auto* b = std::get_if<fe::BinaryExpr>(&ast.exprs[callee_fn->fails_pred].kind)) {
-                    if (b->op == fe::BinaryOp::LtS || b->op == fe::BinaryOp::Lt) cm.fails_kind = "lt0";
+                const auto& fp = ast.exprs[callee_fn->fails_pred].kind;
+                if (auto* id = std::get_if<fe::IdentExpr>(&fp); id && id->name == "carry") {
+                    cm.fails_kind = "carry";
+                } else if (auto* b = std::get_if<fe::BinaryExpr>(&fp)) {
+                    if (b->op == fe::BinaryOp::LtS || b->op == fe::BinaryOp::Lt) {
+                        cm.fails_kind = "lt0";
+                    } else if (b->op == fe::BinaryOp::Eq) {
+                        auto rv = ct.eval_int(b->rhs);
+                        if (rv.has_value() && *rv == -1) cm.fails_kind = "eq_neg1";
+                    }
                 }
             }
         }
@@ -924,7 +1067,13 @@ struct LowerState {
         if (!cs.else_label.empty()) {
             typename Arch::Reg ret_r = static_cast<typename Arch::Reg>(abi.int_rets[0]);
             if constexpr (std::is_same_v<Arch, arch::X86_64>) {
-                if (cm.fails_kind == "lt0") {
+                if (cm.fails_kind == "carry") {
+                    MirInst<Arch> j;
+                    j.mnemonic = "jc";
+                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.span = span;
+                    emit(std::move(j));
+                } else if (cm.fails_kind == "lt0") {
                     MirInst<Arch> c;
                     c.mnemonic = "cmp";
                     c.ops = {PhysRegOp<Arch>{ret_r}, ImmOp{0, {}}};
@@ -932,6 +1081,17 @@ struct LowerState {
                     emit(std::move(c));
                     MirInst<Arch> j;
                     j.mnemonic = "jl";
+                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.span = span;
+                    emit(std::move(j));
+                } else if (cm.fails_kind == "eq_neg1") {
+                    MirInst<Arch> c;
+                    c.mnemonic = "cmp";
+                    c.ops = {PhysRegOp<Arch>{ret_r}, ImmOp{-1, {}}};
+                    c.span = span;
+                    emit(std::move(c));
+                    MirInst<Arch> j;
+                    j.mnemonic = "je";
                     j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
                     j.span = span;
                     emit(std::move(j));
@@ -948,11 +1108,44 @@ struct LowerState {
                     emit(std::move(j));
                 }
             } else {
-                MirInst<Arch> cb;
-                cb.mnemonic = "cbz";
-                cb.ops = {PhysRegOp<Arch>{ret_r}, LabelOp{std::string(cs.else_label), BlockId::invalid()}};
-                cb.span = span;
-                emit(std::move(cb));
+                if (cm.fails_kind == "carry") {
+                    MirInst<Arch> j;
+                    j.mnemonic = "b.cs";
+                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.span = span;
+                    emit(std::move(j));
+                } else if (cm.fails_kind == "lt0") {
+                    MirInst<Arch> c;
+                    c.mnemonic = "cmp";
+                    c.ops = {PhysRegOp<Arch>{ret_r}, ImmOp{0, {}}};
+                    c.span = span;
+                    emit(std::move(c));
+                    MirInst<Arch> j;
+                    j.mnemonic = "b.lt";
+                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.span = span;
+                    emit(std::move(j));
+                } else if (cm.fails_kind == "eq_neg1") {
+                    // Compare ret_r == -1 via `adds xzr, ret_r, #1; b.eq else_label`
+                    MirInst<Arch> c;
+                    c.mnemonic = "adds";
+                    c.ops = {PhysRegOp<Arch>{gen::aarch64::Reg::XZR}, PhysRegOp<Arch>{ret_r},
+                             ImmOp{1, {}}};
+                    c.span = span;
+                    emit(std::move(c));
+                    MirInst<Arch> j;
+                    j.mnemonic = "b.eq";
+                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.span = span;
+                    emit(std::move(j));
+                } else {
+                    MirInst<Arch> cb;
+                    cb.mnemonic = "cbz";
+                    cb.ops = {PhysRegOp<Arch>{ret_r},
+                              LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    cb.span = span;
+                    emit(std::move(cb));
+                }
             }
         }
 
@@ -1027,6 +1220,11 @@ struct LowerState {
                 bool has_else = !s.else_body.empty();
                 emit_branch_if_false(s.cond, has_else ? else_lbl : end_lbl, sn.span);
 
+                // When `unlikely` is specified, the `then` branch is cold; when `likely` is
+                // specified, the `else` branch (if any) is cold.
+                if (s.hint == fe::BranchHint::Unlikely) {
+                    start_block(fresh_label("then"), /*is_cold=*/true);
+                }
                 reg_scopes.emplace_back();
                 lower_stmts(ast.stmt_lists.get(s.then_body));
                 reg_scopes.pop_back();
@@ -1038,7 +1236,7 @@ struct LowerState {
                     jmp.span = sn.span;
                     emit(std::move(jmp));
 
-                    start_block(else_lbl, s.hint == fe::BranchHint::Unlikely);
+                    start_block(else_lbl, s.hint == fe::BranchHint::Likely);
                     reg_scopes.emplace_back();
                     lower_stmts(ast.stmt_lists.get(s.else_body));
                     reg_scopes.pop_back();
@@ -1286,12 +1484,16 @@ struct LowerState {
                     auto ae = ct.eval_int(ld->align_expr);
                     if (ae.has_value() && *ae > 0) al = std::max(al, static_cast<uint32_t>(*ae));
                 }
-                offset_cursor = static_cast<uint32_t>(sema::align_up(offset_cursor + sz, al));
-                int32_t rbp_off = -static_cast<int32_t>(offset_cursor);
+                int32_t rbp_off = 0;
                 if constexpr (std::is_same_v<Arch, arch::AArch64>) {
-                    // On AArch64, store locals at positive offsets from SP after `sub sp, sp, #frame`
-                    // (adjusted once total frame_size is finalized, or negative from x29).
-                    rbp_off = static_cast<int32_t>(offset_cursor - sz);
+                    // On AArch64, align slot start BEFORE adding size so [sp + start] is `al`-aligned.
+                    uint32_t start = static_cast<uint32_t>(sema::align_up(offset_cursor, al));
+                    offset_cursor = start + sz;
+                    rbp_off = static_cast<int32_t>(start);
+                } else {
+                    // On x86-64, slot starts at [rbp - offset_cursor], so aligning after +sz aligns start.
+                    offset_cursor = static_cast<uint32_t>(sema::align_up(offset_cursor + sz, al));
+                    rbp_off = -static_cast<int32_t>(offset_cursor);
                 }
                 fn->locals.push_back(LocalSlot{std::string(ld->name), ty, rbp_off, sz, al, sn.span});
             } else if (auto* sc = std::get_if<fe::ScopeStmt>(&sn.kind)) {
@@ -1301,6 +1503,18 @@ struct LowerState {
                 prescan_locals(ast.stmt_lists.get(ifs->else_body), offset_cursor);
             } else if (auto* ws = std::get_if<fe::WhileStmt>(&sn.kind)) {
                 prescan_locals(ast.stmt_lists.get(ws->body), offset_cursor);
+            } else if (auto* ls = std::get_if<fe::LoopStmt>(&sn.kind)) {
+                prescan_locals(ast.stmt_lists.get(ls->body), offset_cursor);
+            } else if (auto* ms = std::get_if<fe::MatchStmt>(&sn.kind)) {
+                for (const auto& arm : ms->arms) {
+                    prescan_locals(ast.stmt_lists.get(arm.body), offset_cursor);
+                }
+            } else if (auto* us = std::get_if<fe::UncheckedStmt>(&sn.kind)) {
+                prescan_locals(ast.stmt_lists.get(us->body), offset_cursor);
+            } else if (auto* os = std::get_if<fe::OptimizeStmt>(&sn.kind)) {
+                prescan_locals(ast.stmt_lists.get(os->body), offset_cursor);
+            } else if (auto* rs = std::get_if<fe::RawAsmStmt>(&sn.kind)) {
+                prescan_locals(ast.stmt_lists.get(rs->body), offset_cursor);
             }
         }
     }

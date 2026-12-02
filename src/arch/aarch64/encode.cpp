@@ -74,12 +74,25 @@ uint32_t reg_hw(const mir::MirOperand<AArch64>& op) noexcept {
 
 Result<EncodeOutput> encode_inst(const mir::MirInst<AArch64>& inst, DiagEngine& diag,
                                  std::optional<int64_t> local_disp) {
-    // Handle `stp`/`ldp` pre/post-indexed forms seamlessly via table keys `stp_pre`/`ldp_post`.
+    // Handle `stp`/`ldp` pre/post-indexed forms seamlessly via table keys `stp_pre`/`ldp_post`,
+    // and reject unsupported pre/post-indexed addressing modes rather than silently ignoring them.
     std::string_view lookup_mn = inst.mnemonic;
-    if ((inst.mnemonic == "stp" || inst.mnemonic == "ldp") && inst.ops.size() == 3) {
-        if (auto* m = std::get_if<mir::MemOp<AArch64>>(&inst.ops[2])) {
-            if (m->pre_index && inst.mnemonic == "stp") lookup_mn = "stp_pre";
-            if (m->post_index && inst.mnemonic == "ldp") lookup_mn = "ldp_post";
+    for (std::size_t oi = 0; oi < inst.ops.size(); ++oi) {
+        if (auto* m = std::get_if<mir::MemOp<AArch64>>(&inst.ops[oi])) {
+            if (m->pre_index || m->post_index) {
+                if (oi == 2 && inst.ops.size() == 3 && inst.mnemonic == "stp" && m->pre_index &&
+                    !m->post_index) {
+                    lookup_mn = "stp_pre";
+                } else if (oi == 2 && inst.ops.size() == 3 && inst.mnemonic == "ldp" &&
+                           m->post_index && !m->pre_index) {
+                    lookup_mn = "ldp_post";
+                } else {
+                    return unexpected(diag.error(
+                        gen::diag_id(gen::DiagCode::E0700), inst.span,
+                        std::format("unsupported pre/post-indexed memory operand on aarch64 '{}'",
+                                    inst.mnemonic)));
+                }
+            }
         }
     }
 
@@ -317,6 +330,11 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<AArch64>& inst, DiagEngine& 
                 relocs.push_back(EncodedReloc{
                     0, inst.mnemonic == "bl" ? RelocKind::Call26 : RelocKind::Jump26, lbl->name, 0,
                 });
+            } else if (auto* im = std::get_if<mir::ImmOp>(&inst.ops[0]); im && !im->symbol.empty()) {
+                relocs.push_back(EncodedReloc{
+                    0, inst.mnemonic == "bl" ? RelocKind::Call26 : RelocKind::Jump26,
+                    im->symbol, im->value,
+                });
             }
             break;
         }
@@ -331,6 +349,8 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<AArch64>& inst, DiagEngine& 
                 word |= (static_cast<uint32_t>(words) & 0x7FFFFu) << 5;
             } else if (auto* lbl = std::get_if<mir::LabelOp>(&inst.ops[0])) {
                 relocs.push_back(EncodedReloc{0, RelocKind::CondBr19, lbl->name, 0});
+            } else if (auto* im = std::get_if<mir::ImmOp>(&inst.ops[0]); im && !im->symbol.empty()) {
+                relocs.push_back(EncodedReloc{0, RelocKind::CondBr19, im->symbol, im->value});
             }
             break;
         }
@@ -340,9 +360,15 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<AArch64>& inst, DiagEngine& 
             word |= rt;
             if (local_disp.has_value()) {
                 int64_t words = *local_disp / 4;
+                if (!fits_signed<19>(words)) {
+                    return unexpected(diag.error(gen::diag_id(gen::DiagCode::E0701), inst.span,
+                                                 "aarch64 cbz/cbnz branch out of 19-bit range"));
+                }
                 word |= (static_cast<uint32_t>(words) & 0x7FFFFu) << 5;
             } else if (auto* lbl = std::get_if<mir::LabelOp>(&inst.ops[1])) {
                 relocs.push_back(EncodedReloc{0, RelocKind::CondBr19, lbl->name, 0});
+            } else if (auto* im = std::get_if<mir::ImmOp>(&inst.ops[1]); im && !im->symbol.empty()) {
+                relocs.push_back(EncodedReloc{0, RelocKind::CondBr19, im->symbol, im->value});
             }
             break;
         }
@@ -387,6 +413,9 @@ InstEffects compute_effects(const mir::MirInst<AArch64>& inst) {
         }
         for (uint8_t i = 0; i < desc->imp_write_count; ++i) {
             eff.writes |= AArch64::reg_write_mask(static_cast<Reg>(desc->imp_writes[i]));
+        }
+        for (uint8_t i = 0; i < desc->imp_clobber_count; ++i) {
+            eff.clobbers |= AArch64::reg_write_mask(static_cast<Reg>(desc->imp_clobbers[i]));
         }
 
         // Track `sub sp, sp, #imm` / `add sp, sp, #imm` and pre/post-indexed SP pair ops!

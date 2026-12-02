@@ -52,6 +52,15 @@ fe::ExprId MacroExpander::subst_expr(
             return eid;
         },
         [&](const fe::FieldExpr& f) -> fe::ExprId {
+            // Materialize comptime field variable properties (e.g. `f.offset`, `f.size`) during
+            // `comptime for` expansion so each unrolled iteration gets its concrete integer value.
+            if (std::holds_alternative<fe::IdentExpr>(ast_.exprs[f.base].kind) &&
+                (f.field == "offset" || f.field == "size")) {
+                if (auto val = ct_.eval_int(eid); val.has_value()) {
+                    return ast_.exprs.emplace(
+                        fe::ExprNode{orig.span, fe::IntLitExpr{static_cast<uint64_t>(*val)}});
+                }
+            }
             fe::ExprId b = subst_expr(f.base, op_subst);
             return ast_.exprs.emplace(fe::ExprNode{orig.span, fe::FieldExpr{b, f.field}});
         },
@@ -83,6 +92,16 @@ fe::OperandId MacroExpander::subst_operand(
                         fe::OperandNode{orig.span, fe::RegOrSymOp{base->name, r.subreg}});
                 }
                 return it->second;
+            }
+            if (r.subreg == "offset" || r.subreg == "size") {
+                fe::ExprId base_e = ast_.exprs.emplace(fe::ExprNode{orig.span, fe::IdentExpr{r.name}});
+                fe::ExprId fld_e =
+                    ast_.exprs.emplace(fe::ExprNode{orig.span, fe::FieldExpr{base_e, r.subreg}});
+                if (auto val = ct_.eval_int(fld_e); val.has_value()) {
+                    fe::ExprId lit = ast_.exprs.emplace(
+                        fe::ExprNode{orig.span, fe::IntLitExpr{static_cast<uint64_t>(*val)}});
+                    return ast_.operands.emplace(fe::OperandNode{orig.span, fe::ImmOp{lit}});
+                }
             }
             return oid;
         },
@@ -218,11 +237,20 @@ void MacroExpander::expand_stmts(std::span<const fe::StmtId> in, std::vector<fe:
                 TypeId ty = ct_.resolve_type_expr(fe_fields->type, copy);
                 if (ty.is_valid()) {
                     if (auto* st = std::get_if<StructType>(&copy.get(ty).kind)) {
+                        auto raw_body = ast_.stmt_lists.get(cfor->body);
+                        std::vector<fe::StmtId> body_copy(raw_body.begin(), raw_body.end());
+                        std::unordered_map<std::string_view, fe::OperandId> empty_op;
+                        std::unordered_map<std::string_view, std::string_view> empty_lbl;
                         for (const auto& f : st->fields) {
                             ct_.push_field_var(std::string(cfor->var_name),
                                                ComptimeFieldBinding{f.name, f.offset, f.size});
-                            // Materialize any comptime expressions inside body for this iteration.
-                            expand_stmts(ast_.stmt_lists.get(cfor->body), out, depth);
+                            // Clone and materialize comptime field expressions for this iteration.
+                            std::vector<fe::StmtId> cloned;
+                            cloned.reserve(body_copy.size());
+                            for (fe::StmtId bs : body_copy) {
+                                cloned.push_back(clone_stmt_with_subst(bs, empty_op, empty_lbl));
+                            }
+                            expand_stmts(cloned, out, depth);
                             ct_.pop_field_var(std::string(cfor->var_name));
                         }
                     }
@@ -262,10 +290,12 @@ void MacroExpander::expand_stmts(std::span<const fe::StmtId> in, std::vector<fe:
                 }
                 if (!ok) continue;
 
-                // Hygiene: rename internal labels defined in macro body
+                // Hygiene: rename internal labels defined in macro body.
+                // Copy body_stmts before cloning because clone_stmt_with_subst may grow stmt_lists.
                 uint32_t hid = ++hygiene_counter_;
                 std::unordered_map<std::string_view, std::string_view> lbl_subst;
-                auto body_stmts = ast_.stmt_lists.get(mac->body);
+                auto raw_body = ast_.stmt_lists.get(mac->body);
+                std::vector<fe::StmtId> body_stmts(raw_body.begin(), raw_body.end());
                 for (fe::StmtId bs : body_stmts) {
                     if (auto* ls = std::get_if<fe::LabelStmt>(&ast_.stmts[bs].kind)) {
                         std::string fresh = std::format(".__m{}_{}", hid, ls->name);
@@ -274,6 +304,7 @@ void MacroExpander::expand_stmts(std::span<const fe::StmtId> in, std::vector<fe:
                 }
 
                 std::vector<fe::StmtId> cloned;
+                cloned.reserve(body_stmts.size());
                 for (fe::StmtId bs : body_stmts) {
                     fe::StmtId cs = clone_stmt_with_subst(bs, op_subst, lbl_subst);
                     cloned.push_back(cs);

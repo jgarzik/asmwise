@@ -14,6 +14,8 @@ namespace aw::mir {
 
 // Jasmin-inspired no-implicit-spilling symbolic register allocator (`reg x = auto(...)`).
 // Fails with E0303 rather than silently introducing stack traffic if registers are exhausted.
+// Uses backward CFG liveness for physical registers and extends intervals across loop back-edges
+// so an allocated register never clobbers a physical register live across the vreg's lifetime.
 template <arch::TargetArch Arch>
 class NoSpillRegAllocPass {
 public:
@@ -40,22 +42,32 @@ private:
     void allocate_func(MirFunc<Arch>& fn, DiagEngine& diag) {
         const auto& abi = gen::abi_desc(fn.abi);
         const std::size_t nv = fn.vregs.size();
+        const std::size_t nb = fn.blocks.size();
 
-        // Linearize instruction positions and compute vreg & fixed-phys intervals
+        CfgBuildPass<Arch>::build_func_cfg(fn);
+
+        // Compute return-register live-out mask for `ret` blocks
+        arch::UnitMask ret_mask;
+        for (uint8_t i = 0; i < abi.int_ret_count; ++i) {
+            ret_mask |= Arch::reg_unit_mask(static_cast<typename Arch::Reg>(abi.int_rets[i]));
+        }
+        for (uint8_t i = 0; i < abi.fp_ret_count; ++i) {
+            ret_mask |= Arch::reg_unit_mask(static_cast<typename Arch::Reg>(abi.fp_rets[i]));
+        }
+
+        // Linearize instruction positions per block and record vreg def/use bounds
+        std::vector<uint32_t> blk_start(nb, 0);
+        std::vector<uint32_t> blk_end(nb, 0);
         std::vector<Interval> vreg_iv(nv);
         std::vector<uint32_t> call_positions;
-        struct FixedUse {
-            uint32_t pos;
-            arch::UnitMask mask;
-        };
-        std::vector<FixedUse> fixed_uses;
+        std::vector<arch::InstEffects> all_eff;
 
         uint32_t pos = 0;
-        for (const auto& blk : fn.blocks) {
-            for (const auto& inst : blk.insts) {
+        for (std::size_t bi = 0; bi < nb; ++bi) {
+            blk_start[bi] = pos;
+            for (const auto& inst : fn.blocks[bi].insts) {
                 auto eff = inst_effects(inst);
-                arch::UnitMask touched = eff.reads | eff.writes | eff.clobbers;
-                if (touched.any()) fixed_uses.push_back(FixedUse{pos, touched});
+                all_eff.push_back(eff);
                 if (eff.flow == gen::FlowKind::Call) call_positions.push_back(pos);
 
                 for (const auto& op : inst.ops) {
@@ -63,13 +75,87 @@ private:
                         auto& iv = vreg_iv[vr->id.raw];
                         iv.start = std::min(iv.start, pos);
                         iv.end = std::max(iv.end, pos);
-                    } else if (auto* m = std::get_if<MemOp<Arch>>(&op); m && m->base_vreg.has_value()) {
+                    } else if (auto* m = std::get_if<MemOp<Arch>>(&op);
+                               m && m->base_vreg.has_value()) {
                         auto& iv = vreg_iv[m->base_vreg->raw];
                         iv.start = std::min(iv.start, pos);
                         iv.end = std::max(iv.end, pos);
                     }
                 }
                 ++pos;
+            }
+            blk_end[bi] = pos;
+        }
+        const uint32_t total_insts = pos;
+
+        // Extend vreg lifetimes across any CFG loop back-edge (bi -> succ where succ <= bi)
+        for (std::size_t bi = 0; bi < nb; ++bi) {
+            if (blk_end[bi] == blk_start[bi]) continue;
+            uint32_t loop_end = blk_end[bi] - 1;
+            for (BlockId succ : fn.blocks[bi].succs) {
+                if (succ.raw <= bi) {
+                    uint32_t loop_start = blk_start[succ.raw];
+                    for (auto& iv : vreg_iv) {
+                        if (!iv.valid()) continue;
+                        // If a vreg is defined before the loop and used inside (or across) it,
+                        // it must remain live until the end of the loop body.
+                        if (iv.start < loop_start && iv.end >= loop_start && iv.end < loop_end) {
+                            iv.end = loop_end;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Backward CFG dataflow for physical-register liveness (live_in / live_out per block)
+        std::vector<arch::UnitMask> block_use(nb);
+        std::vector<arch::UnitMask> block_def(nb);
+        for (std::size_t bi = 0; bi < nb; ++bi) {
+            arch::UnitMask defs;
+            arch::UnitMask uses;
+            for (uint32_t p = blk_start[bi]; p < blk_end[bi]; ++p) {
+                const auto& eff = all_eff[p];
+                uses |= (eff.reads & ~defs);
+                defs |= (eff.writes | eff.clobbers);
+            }
+            block_use[bi] = uses;
+            block_def[bi] = defs;
+        }
+
+        std::vector<arch::UnitMask> live_in(nb);
+        std::vector<arch::UnitMask> live_out(nb);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (std::size_t bi = nb; bi-- > 0;) {
+                arch::UnitMask out;
+                if (fn.blocks[bi].succs.empty() && !fn.blocks[bi].insts.empty() &&
+                    all_eff[blk_end[bi] - 1].flow == gen::FlowKind::Ret) {
+                    out |= ret_mask;
+                }
+                for (BlockId s : fn.blocks[bi].succs) {
+                    out |= live_in[s.raw];
+                }
+                arch::UnitMask in = block_use[bi] | (out & ~block_def[bi]);
+                if (out != live_out[bi] || in != live_in[bi]) {
+                    live_out[bi] = out;
+                    live_in[bi] = in;
+                    changed = true;
+                }
+            }
+        }
+
+        // Compute per-instruction physical-register interference mask:
+        // a physical register interferes at position `p` if it is read/written/clobbered at `p`
+        // OR live-across `p` (live_before or live_after).
+        std::vector<arch::UnitMask> phys_interf(total_insts);
+        for (std::size_t bi = 0; bi < nb; ++bi) {
+            arch::UnitMask live = live_out[bi];
+            for (uint32_t p = blk_end[bi]; p-- > blk_start[bi];) {
+                const auto& eff = all_eff[p];
+                arch::UnitMask before = (live & ~(eff.writes | eff.clobbers)) | eff.reads;
+                phys_interf[p] = live | before | eff.reads | eff.writes | eff.clobbers;
+                live = before;
             }
         }
 
@@ -141,6 +227,14 @@ private:
                 }
             }
 
+            // Union all physical-register interferences across [iv.start, iv.end]
+            arch::UnitMask iv_phys_conflict;
+            if (iv.valid()) {
+                for (uint32_t p = iv.start; p <= iv.end && p < total_insts; ++p) {
+                    iv_phys_conflict |= phys_interf[p];
+                }
+            }
+
             std::optional<typename Arch::Reg> chosen;
             for (auto cand : candidates) {
                 arch::UnitMask cm = Arch::reg_unit_mask(cand);
@@ -150,19 +244,10 @@ private:
                                  callee_pool.end();
                     if (!is_cs && desc.reg_class != fe::AutoRegClass::CallerSaved) continue;
                 }
-                // Check interference against fixed physical uses within [iv.start, iv.end]
-                bool conflict = false;
-                if (iv.valid()) {
-                    for (const auto& fu : fixed_uses) {
-                        if (fu.pos >= iv.start && fu.pos <= iv.end && fu.mask.intersects(cm)) {
-                            conflict = true;
-                            break;
-                        }
-                    }
-                }
-                if (conflict) continue;
+                if (iv_phys_conflict.intersects(cm)) continue;
 
                 // Check interference against already-assigned vregs
+                bool conflict = false;
                 for (uint32_t other = 0; other < nv; ++other) {
                     if (other == vid || fn.vregs[other].assigned_phys == 0xFFFF) continue;
                     if (iv.overlaps(vreg_iv[other]) &&
