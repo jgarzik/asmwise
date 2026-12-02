@@ -1,6 +1,6 @@
 # `asmwise` User Guide & Language Reference
 
-Complete reference for the **`asmwise`** assembler and the `.aw` assembly language targeting **x86-64** and **aarch64** across **Linux (ELF64)**, **macOS (Mach-O64)**, and **Windows (PE/COFF64)**.
+Complete practical guide for the **`asmwise`** assembler and the `.aw` assembly language targeting **x86-64** and **aarch64** across **Linux (ELF64)**, **macOS (Mach-O64)**, and **Windows (PE/COFF64)**. For the authoritative formal definition, PEG grammar, and normative verifier rules, see [`spec/SPEC.md`](../spec/SPEC.md), [`spec/grammar.peg`](../spec/grammar.peg), and [`spec/lexical.toml`](../spec/lexical.toml).
 
 ---
 
@@ -50,6 +50,7 @@ Usage: asmwise [options] <input.aw>
 | `-O1`, `--optimize` | Enable opt-in safe optimizer passes across the translation unit |
 | `-g0`, `--no-debug` | Disable DWARF v5, SEH, and compact unwind emission |
 | `--check` | Parse, resolve, lower, and run all static verifiers without writing an object |
+| `--check-syntax` | Run lexer and parser syntax check only (no semantic resolution or imports) |
 | `--emit-asm` | Print lowered textual assembly listing to stdout |
 | `--dump-ast` | Print parsed flat Arena AST to stdout |
 | `--dump-hir` | Print resolved Typed HIR summary to stdout |

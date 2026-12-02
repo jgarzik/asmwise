@@ -4,7 +4,7 @@
 
 `asmwise` occupies the space between traditional assemblers (NASM, GAS) and systems languages (C, Rust, Zig). You retain complete, predictable authority over every physical register, stack slot, flag, and emitted machine instruction — while the assembler performs static verification across every control-flow path to eliminate stack corruption, register clobbers, field-width mismatches, unchecked error returns, resource leaks, and lock violations at assembly time.
 
-> **Status:** Complete v1 implementation (Phases 1–6) validated across x86-64 & aarch64 and ELF64 / Mach-O64 / PE-COFF64. Read the full [User Guide & Language Reference](docs/USER_GUIDE.md) or [DESIGN.md](DESIGN.md).
+> **Status:** Complete v1 implementation (Phases 1–6) validated across x86-64 & aarch64 and ELF64 / Mach-O64 / PE-COFF64. Read the [Formal Language Specification](spec/SPEC.md) (Single Source of Truth), [User Guide](docs/USER_GUIDE.md), or [DESIGN.md](DESIGN.md).
 
 ---
 
@@ -104,6 +104,7 @@ make test-diag      # Negative diagnostic tests (every static check & error code
 make test-diff      # Byte-for-byte differential encoding oracle vs llvm-mc/nasm/aarch64-as
 make test-e2e       # End-to-end assemble -> link -> run & ELF/Mach-O/COFF structural checks
 make test-coverage  # Verifies aggregate tests exercise all language features & diagnostic codes
+make test-spec      # Verifies executable PEG grammar, differential parser fuzzer, spec sync & rule traceability
 ```
 
 ### Example CLI Usage
@@ -126,9 +127,10 @@ make test-coverage  # Verifies aggregate tests exercise all language features & 
 
 ---
 
-## Documentation
+## Documentation & Formal Specification
 
-- **[User Guide & Language Reference](docs/USER_GUIDE.md)** — Exhaustive guide to `.aw` syntax, types, ABIs, pseudo-ops, macros, `comptime`, static verification, `-O1` passes, debug/unwind output, and all diagnostics.
+- **[Formal Language Specification](spec/SPEC.md)** — Authoritative Single Source of Truth with traceable `r[aw.*]` normative rules, formal verifier lattices, and CI-synced tables backed by [spec/lexical.toml](spec/lexical.toml), [spec/grammar.peg](spec/grammar.peg), and [spec/conformance.toml](spec/conformance.toml).
+- **[User Guide & Language Reference](docs/USER_GUIDE.md)** — Practical tutorial & reference for `.aw` syntax, types, ABIs, pseudo-ops, macros, `comptime`, static verification, `-O1` passes, debug/unwind output, and all diagnostics.
 - **[Architecture & Design Blueprint](DESIGN.md)** — Compiler pipeline, C++23 arena/concept idioms, TOML/CSV codegen tables, and milestones.
 - **[Original Design Notes](notes.md)** — Motivation and prior-art survey.
 

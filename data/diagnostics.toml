@@ -1,331 +1,387 @@
 # asmwise diagnostics catalog — compiled into build/gen/diag_table.hpp
+# Every diagnostic links via `spec_rule` to a normative `r[aw.*]` rule in spec/SPEC.md.
 
 [[diag]]
 code = "E0001"
 severity = "error"
 category = "lexer"
+spec_rule = "aw.lex.chars"
 template = "unexpected character in input"
 
 [[diag]]
 code = "E0002"
 severity = "error"
 category = "lexer"
+spec_rule = "aw.lex.literals"
 template = "unterminated string or character literal"
 
 [[diag]]
 code = "E0003"
 severity = "error"
 category = "lexer"
+spec_rule = "aw.lex.literals"
 template = "invalid integer literal"
 
 [[diag]]
 code = "E0010"
 severity = "error"
 category = "parser"
+spec_rule = "aw.syntax.grammar"
 template = "unexpected token"
 
 [[diag]]
 code = "E0011"
 severity = "error"
 category = "parser"
+spec_rule = "aw.syntax.ident"
 template = "expected identifier"
 
 [[diag]]
 code = "E0012"
 severity = "error"
 category = "parser"
+spec_rule = "aw.syntax.type_expr"
 template = "expected type expression"
 
 [[diag]]
 code = "E0013"
 severity = "error"
 category = "parser"
+spec_rule = "aw.syntax.expr_prec"
 template = "expected expression"
 
 [[diag]]
 code = "E0014"
 severity = "error"
 category = "parser"
+spec_rule = "aw.syntax.operand"
 template = "expected operand"
 
 [[diag]]
 code = "E0015"
 severity = "error"
 category = "parser"
+spec_rule = "aw.syntax.attributes"
 template = "invalid attribute or modifier"
 
 [[diag]]
 code = "E0100"
 severity = "error"
 category = "import"
+spec_rule = "aw.mod.import_resolve"
 template = "imported file not found"
 
 [[diag]]
 code = "E0101"
 severity = "error"
 category = "import"
+spec_rule = "aw.mod.acyclic"
 template = "cyclic module import detected"
 
 [[diag]]
 code = "E0110"
 severity = "error"
 category = "comptime"
+spec_rule = "aw.comptime.eval"
 template = "expression is not a compile-time constant"
 
 [[diag]]
 code = "E0111"
 severity = "error"
 category = "comptime"
+spec_rule = "aw.comptime.static_assert"
 template = "static_assert failed"
 
 [[diag]]
 code = "E0112"
 severity = "error"
 category = "comptime"
+spec_rule = "aw.comptime.div_zero"
 template = "division or modulo by zero in comptime expression"
 
 [[diag]]
 code = "E0120"
 severity = "error"
 category = "macro"
+spec_rule = "aw.macro.arity_lookup"
 template = "unknown macro or argument mismatch"
 
 [[diag]]
 code = "E0121"
 severity = "error"
 category = "macro"
+spec_rule = "aw.macro.recursion_limit"
 template = "macro expansion recursion limit exceeded"
 
 [[diag]]
 code = "E0122"
 severity = "error"
 category = "macro"
+spec_rule = "aw.macro.typed_params"
 template = "macro argument does not satisfy typed parameter constraint"
 
 [[diag]]
 code = "E0200"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.resolve"
 template = "undefined symbol or type"
 
 [[diag]]
 code = "E0201"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.unique_decl"
 template = "duplicate declaration in same scope"
 
 [[diag]]
 code = "E0202"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.struct_layout"
 template = "struct field layout overlap or misalignment"
 
 [[diag]]
 code = "E0203"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.field_lookup"
 template = "unknown field on struct or bitstruct"
 
 [[diag]]
 code = "E0204"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.mem_width"
 template = "memory operand width mismatch against typed field"
 
 [[diag]]
 code = "E0205"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.static_init"
 template = "invalid static aggregate or dispatch table initializer"
 
 [[diag]]
 code = "E0206"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.bitstruct"
 template = "bitstruct field exceeds backing integer width or overlaps"
 
 [[diag]]
 code = "E0207"
 severity = "error"
 category = "type"
+spec_rule = "aw.type.compat"
 template = "incompatible pointer or function signature type"
 
 [[diag]]
 code = "E0300"
 severity = "error"
 category = "register"
+spec_rule = "aw.reg.phys_lookup"
 template = "unknown physical register for target architecture"
 
 [[diag]]
 code = "E0301"
 severity = "error"
 category = "register"
+spec_rule = "aw.reg.alias_disjoint"
 template = "overlapping physical register alias in same scope"
 
 [[diag]]
 code = "E0302"
 severity = "error"
 category = "register"
+spec_rule = "aw.reg.subreg_proj"
 template = "invalid subregister projection for register width"
 
 [[diag]]
 code = "E0303"
 severity = "error"
 category = "regalloc"
+spec_rule = "aw.reg.nospill_alloc"
 template = "cannot allocate symbolic register without spilling"
 
 [[diag]]
 code = "E0400"
 severity = "error"
 category = "abi"
+spec_rule = "aw.abi.contract"
 template = "unknown or incompatible ABI for target architecture"
 
 [[diag]]
 code = "E0401"
 severity = "error"
 category = "stack"
+spec_rule = "aw.stack.merge_depth"
 template = "inconsistent stack depth at control-flow merge point"
 
 [[diag]]
 code = "E0402"
 severity = "error"
 category = "stack"
+spec_rule = "aw.stack.call_align"
 template = "stack pointer misaligned at call site"
 
 [[diag]]
 code = "E0403"
 severity = "error"
 category = "stack"
+spec_rule = "aw.stack.callee_saved"
 template = "callee-saved register modified without restoration before return"
 
 [[diag]]
 code = "E0404"
 severity = "error"
 category = "stack"
+spec_rule = "aw.stack.exit_depth"
 template = "non-zero stack depth on function exit"
 
 [[diag]]
 code = "E0405"
 severity = "error"
 category = "context"
+spec_rule = "aw.ctx.contract"
 template = "handler violates custom execution context contract"
 
 [[diag]]
 code = "E0406"
 severity = "error"
 category = "stack"
+spec_rule = "aw.stack.frame_locals"
 template = "local stack variable requires frame(auto)"
 
 [[diag]]
 code = "E0500"
 severity = "error"
 category = "liveness"
+spec_rule = "aw.live.initialized"
 template = "use of uninitialized register or stack local"
 
 [[diag]]
 code = "E0501"
 severity = "error"
 category = "liveness"
+spec_rule = "aw.live.clobber_invalidation"
 template = "use of register binding invalidated by clobber"
 
 [[diag]]
 code = "E0502"
 severity = "error"
 category = "flags"
+spec_rule = "aw.flags.handle_clobber"
 template = "CPU flags bound to handle were overwritten before use"
 
 [[diag]]
 code = "E0503"
 severity = "error"
 category = "flags"
+spec_rule = "aw.flags.undef_bit"
 template = "CPU flag bit read is undefined by producer instruction"
 
 [[diag]]
 code = "E0504"
 severity = "error"
 category = "results"
+spec_rule = "aw.result.must_check"
 template = "must_check call result used or dropped without checking failure condition"
 
 [[diag]]
 code = "E0600"
 severity = "error"
 category = "ownership"
+spec_rule = "aw.own.linear_no_leak"
 template = "owned resource leaked on function exit path"
 
 [[diag]]
 code = "E0601"
 severity = "error"
 category = "ownership"
+spec_rule = "aw.own.use_after_consume"
 template = "use of owned resource after move or consumption"
 
 [[diag]]
 code = "E0602"
 severity = "error"
 category = "refinement"
+spec_rule = "aw.refine.nonnull_branch"
 template = "tagged or nullable value used without required tag/non-null refinement"
 
 [[diag]]
 code = "E0603"
 severity = "error"
 category = "concurrency"
+spec_rule = "aw.conc.atomic_field"
 template = "non-atomic access to atomic<T> field"
 
 [[diag]]
 code = "E0604"
 severity = "error"
 category = "concurrency"
+spec_rule = "aw.conc.guarded_lock"
 template = "access to guarded field without holding required lock"
 
 [[diag]]
 code = "E0605"
 severity = "error"
 category = "concurrency"
+spec_rule = "aw.conc.lock_balance"
 template = "lock leaked, double-locked, or double-unlocked along control-flow path"
 
 [[diag]]
 code = "E0700"
 severity = "error"
 category = "encode"
+spec_rule = "aw.enc.isa_match"
 template = "unknown instruction mnemonic or unsupported operand combination"
 
 [[diag]]
 code = "E0701"
 severity = "error"
 category = "encode"
+spec_rule = "aw.enc.range_bounds"
 template = "immediate or branch displacement out of encodable range"
 
 [[diag]]
 code = "E0702"
 severity = "error"
 category = "encode"
+spec_rule = "aw.enc.label_resolve"
 template = "unresolved label or symbol reference"
 
 [[diag]]
 code = "E0703"
 severity = "error"
 category = "object"
+spec_rule = "aw.obj.format_unwind"
 template = "unsupported relocation or object format write failure"
 
 [[diag]]
 code = "W0001"
 severity = "warning"
 category = "lint"
+spec_rule = "aw.lint.partial_reg"
 template = "partial-register write may incur false dependency or stall"
 
 [[diag]]
 code = "W0002"
 severity = "warning"
 category = "lint"
+spec_rule = "aw.lint.zero_idiom"
 template = "suboptimal zeroing encoding; consider 'zero reg' or 32-bit xor"
 
 [[diag]]
 code = "W0003"
 severity = "warning"
 category = "lint"
+spec_rule = "aw.lint.self_move"
 template = "redundant register-to-register self-move"
 
 [[diag]]
 code = "W0004"
 severity = "warning"
 category = "lint"
+spec_rule = "aw.lint.unreachable"
 template = "unreachable instruction after unconditional control transfer"

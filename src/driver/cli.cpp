@@ -30,6 +30,8 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <fstream>
+#include <sstream>
 
 namespace aw::driver {
 
@@ -48,6 +50,7 @@ void print_usage() {
         "  -O1, --optimize     Enable opt-in safe optimizer passes\n"
         "  -g0, --no-debug     Disable DWARF v5 / SEH / compact unwind emission\n"
         "  --check             Run frontend + static verifiers only (no object output)\n"
+        "  --check-syntax      Run lexer + parser syntax check only (no sema/imports)\n"
         "  --emit-asm          Print lowered textual assembly to stdout\n"
         "  --dump-ast          Print parsed AST to stdout\n"
         "  --dump-hir          Print resolved HIR to stdout\n"
@@ -233,6 +236,8 @@ int run_cli(int argc, char** argv) {
             opts.emit_debug_unwind = false;
         } else if (arg == "--check") {
             opts.check_only = true;
+        } else if (arg == "--check-syntax") {
+            opts.check_syntax = true;
         } else if (arg == "--emit-asm") {
             opts.emit_asm = true;
         } else if (arg == "--dump-ast") {
@@ -276,6 +281,26 @@ int run_cli(int argc, char** argv) {
     fe::AstContext ast;
     StringInterner interner;
     DiagEngine diag;
+
+    if (opts.check_syntax) {
+        std::ifstream ifs(opts.input_path);
+        if (!ifs) {
+            std::fprintf(stderr, "error: cannot open '%s'\n", opts.input_path.c_str());
+            return 1;
+        }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        FileId fid = sm.add_file(opts.input_path, ss.str());
+        fe::Lexer lex(sm, fid, diag);
+        auto toks = lex.tokenize();
+        fe::Parser parser(toks, ast, diag);
+        parser.parse_file(ast.root_decls);
+        if (diag.has_errors()) {
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
+            return 1;
+        }
+        return 0;
+    }
 
     fe::ModuleLoader loader(sm, ast, diag, opts.include_dirs);
     auto root = loader.load_file(opts.input_path);

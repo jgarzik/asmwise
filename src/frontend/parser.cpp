@@ -1163,35 +1163,7 @@ TypeExprId Parser::parse_type() {
 // ---- Pratt Expression Parser ----
 
 int Parser::binary_prec(TokenKind k) noexcept {
-    switch (k) {
-        case TokenKind::PipePipe: return 1;
-        case TokenKind::AmpAmp: return 2;
-        case TokenKind::Pipe: return 3;
-        case TokenKind::Caret: return 4;
-        case TokenKind::Amp: return 5;
-        case TokenKind::EqEq:
-        case TokenKind::BangEq: return 6;
-        case TokenKind::Lt:
-        case TokenKind::LtEq:
-        case TokenKind::Gt:
-        case TokenKind::GtEq:
-        case TokenKind::LtS:
-        case TokenKind::LtEqS:
-        case TokenKind::GtS:
-        case TokenKind::GtEqS:
-        case TokenKind::LtU:
-        case TokenKind::LtEqU:
-        case TokenKind::GtU:
-        case TokenKind::GtEqU: return 7;
-        case TokenKind::Shl:
-        case TokenKind::Shr: return 8;
-        case TokenKind::Plus:
-        case TokenKind::Minus: return 9;
-        case TokenKind::Star:
-        case TokenKind::Slash:
-        case TokenKind::Percent: return 10;
-        default: return 0;
-    }
+    return token_binary_prec(k);
 }
 
 std::optional<BinaryOp> Parser::to_binary_op(TokenKind k) noexcept {

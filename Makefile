@@ -47,8 +47,9 @@ CXXFLAGS := $(CXXFLAGS_COMMON) $(CXXFLAGS_MODE) $(SAN_FLAGS)
 LDFLAGS  := $(SAN_FLAGS) $(LLVM_LDFLAGS)
 DEPFLAGS  = -MMD -MP -MF $(@:.o=.d)
 
-# Generated C++23 table headers (populated in M0.2)
+# Generated C++23 table headers (populated from spec/ + data/)
 GEN_STAMP := $(GEN_DIR)/.codegen.stamp
+SPEC_FILES := $(wildcard spec/*.toml)
 DATA_FILES := $(wildcard data/*.toml data/*/*.toml data/*/*.csv)
 CODEGEN_SCRIPTS := $(wildcard tools/codegen.py tools/gen_*.py)
 
@@ -67,16 +68,16 @@ CLI_BIN  := $(BIN_DIR)/asmwise$(EXE_EXT)
 
 ALL_DEPS := $(LIB_OBJS:.o=.d) $(DRIVER_OBJ:.o=.d) $(UNIT_OBJS:.o=.d)
 
-.PHONY: all clean codegen test test-unit test-diag test-diff test-e2e test-coverage heavy-gate
+.PHONY: all clean codegen test test-unit test-diag test-diff test-e2e test-coverage test-spec heavy-gate
 
 all: codegen $(UNIT_BIN) $(if $(DRIVER_SRC),$(CLI_BIN),)
 
 codegen: $(GEN_STAMP)
 
-$(GEN_STAMP): $(DATA_FILES) $(CODEGEN_SCRIPTS)
+$(GEN_STAMP): $(SPEC_FILES) $(DATA_FILES) $(CODEGEN_SCRIPTS)
 	@mkdir -p $(GEN_DIR)
 	@if [ -f tools/codegen.py ]; then \
-		$(PYTHON) tools/codegen.py --data data --out $(GEN_DIR); \
+		$(PYTHON) tools/codegen.py --spec spec --data data --out $(GEN_DIR); \
 	fi
 	@touch $@
 
@@ -133,7 +134,15 @@ test-coverage:
 		echo "[SKIP] test-coverage (feature matrix not yet populated)"; \
 	fi
 
-test: test-unit test-diag test-diff test-e2e test-coverage
+test-spec: $(if $(DRIVER_SRC),$(CLI_BIN),)
+	@if [ -f tools/check_grammar.py ] && [ -x "$(CLI_BIN)" ]; then \
+		$(PYTHON) tools/check_grammar.py --bin $(CLI_BIN); \
+	fi
+	@if [ -f tools/check_spec.py ]; then \
+		$(PYTHON) tools/check_spec.py --check; \
+	fi
+
+test: test-unit test-diag test-diff test-e2e test-coverage test-spec
 
 JOBS := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 

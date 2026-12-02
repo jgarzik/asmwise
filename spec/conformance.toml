@@ -1,0 +1,333 @@
+# Rule-Level Conformance Traceability Matrix for spec/SPEC.md
+# Verified mechanically in CI by tools/check_spec.py --check.
+# Every normative r[aw.*] anchor in spec/SPEC.md MUST map to concrete test files
+# and patterns proving executable coverage.
+
+[meta]
+spec = "spec/SPEC.md"
+
+# ---- Section 1: Lexical Structure ----
+[[rule]]
+id = "aw.lex.chars"
+tests = ["tests/unit/test_frontend.cpp"]
+patterns = ["lexer", "tokenize"]
+
+[[rule]]
+id = "aw.lex.comments_ws"
+tests = ["tests/unit/test_frontend.cpp"]
+patterns = ["/*", "//", ";"]
+
+[[rule]]
+id = "aw.lex.literals"
+tests = ["tests/unit/test_frontend.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["0x", "0b1010_0101", "hi\\n\\0"]
+
+[[rule]]
+id = "aw.lex.keywords_ops"
+tests = ["tests/unit/test_regressions.cpp", "tools/check_grammar.py"]
+patterns = ["lookup_keyword", "lexical.toml"]
+
+# ---- Section 2: Concrete Grammar ----
+[[rule]]
+id = "aw.syntax.grammar"
+tests = ["tests/unit/test_frontend.cpp", "tests/unit/test_regressions.cpp", "tools/check_grammar.py"]
+patterns = ["E0010", "parse_file", "NEGATIVE_SYNTAX_CASES"]
+
+[[rule]]
+id = "aw.syntax.ident"
+tests = ["tests/unit/test_frontend.cpp"]
+patterns = ["Ident", "DotIdent"]
+
+[[rule]]
+id = "aw.syntax.type_expr"
+tests = ["tests/unit/test_frontend.cpp", "tests/unit/test_sema.cpp"]
+patterns = ["ptr<", "[ptr<void> : 4]"]
+
+[[rule]]
+id = "aw.syntax.expr_prec"
+tests = ["tests/unit/test_frontend.cpp", "tests/unit/test_sema.cpp"]
+patterns = ["<s", "parse_file"]
+
+[[rule]]
+id = "aw.syntax.operand"
+tests = ["tests/unit/test_frontend.cpp", "tests/unit/test_encode.cpp"]
+patterns = ["MemOp", "pre_index"]
+
+[[rule]]
+id = "aw.syntax.attributes"
+tests = ["tests/unit/test_frontend.cpp", "tests/unit/test_lower.cpp"]
+patterns = ["layout(explicit)", "frame(auto)"]
+
+# ---- Section 3: Modules and Imports ----
+[[rule]]
+id = "aw.mod.import_resolve"
+tests = ["tests/unit/test_sema.cpp", "tests/e2e/basic_math_x86_64.aw"]
+patterns = ["import "]
+
+[[rule]]
+id = "aw.mod.acyclic"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["E0101"]
+
+# ---- Section 4: Comptime & Reflection ----
+[[rule]]
+id = "aw.comptime.eval"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["const ", "resolve"]
+
+[[rule]]
+id = "aw.comptime.static_assert"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["static_assert", "E0111"]
+
+[[rule]]
+id = "aw.comptime.div_zero"
+tests = ["tests/unit/test_regressions.cpp"]
+patterns = ["E0112"]
+
+[[rule]]
+id = "aw.comptime.reflection"
+tests = ["tests/unit/test_sema.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["sizeof(", "offsetof(", "alignof(", "fields(", "comptime if", "comptime for"]
+
+# ---- Section 5: Hygienic Macros ----
+[[rule]]
+id = "aw.macro.arity_lookup"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["macro "]
+
+[[rule]]
+id = "aw.macro.recursion_limit"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["macro "]
+
+[[rule]]
+id = "aw.macro.typed_params"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["E0122"]
+
+[[rule]]
+id = "aw.macro.hygiene_clobbers"
+tests = ["tests/unit/test_sema.cpp", "tests/unit/test_verify.cpp"]
+patterns = ["clobbers("]
+
+# ---- Section 6: Types, Layout & Statics ----
+[[rule]]
+id = "aw.type.resolve"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["resolve"]
+
+[[rule]]
+id = "aw.type.unique_decl"
+tests = ["tests/unit/test_sema.cpp"]
+patterns = ["struct "]
+
+[[rule]]
+id = "aw.type.struct_layout"
+tests = ["tests/unit/test_sema.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["layout(explicit)", "E0202", "align(3)"]
+
+[[rule]]
+id = "aw.type.field_lookup"
+tests = ["tests/unit/test_lower.cpp", "tests/unit/test_sema.cpp"]
+patterns = ["[p.first]", "offsetof("]
+
+[[rule]]
+id = "aw.type.mem_width"
+tests = ["tests/unit/test_lower.cpp", "tests/diagnostics/err_width_and_alias.aw"]
+patterns = ["E0204"]
+
+[[rule]]
+id = "aw.type.static_init"
+tests = ["tests/unit/test_sema.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["..zero", "static dispatch", "hi\\n\\0"]
+
+[[rule]]
+id = "aw.type.bitstruct"
+tests = ["tests/unit/test_sema.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["bitstruct ", ".shift", "E0206"]
+
+[[rule]]
+id = "aw.type.compat"
+tests = ["tests/unit/test_sema.cpp", "tests/unit/test_phase5_6.cpp"]
+patterns = ["ptr<", "owned<"]
+
+# ---- Section 7: Registers & Allocation ----
+[[rule]]
+id = "aw.reg.phys_lookup"
+tests = ["tests/unit/test_tables.cpp", "tests/unit/test_lower.cpp"]
+patterns = ["parse_reg"]
+
+[[rule]]
+id = "aw.reg.alias_disjoint"
+tests = ["tests/unit/test_lower.cpp", "tests/diagnostics/err_width_and_alias.aw"]
+patterns = ["E0301"]
+
+[[rule]]
+id = "aw.reg.subreg_proj"
+tests = ["tests/unit/test_tables.cpp", "tests/unit/test_lower.cpp"]
+patterns = ["subreg"]
+
+[[rule]]
+id = "aw.reg.nospill_alloc"
+tests = ["tests/unit/test_phase5_6.cpp", "tests/unit/test_regressions.cpp", "tests/diagnostics/err_regalloc_spill.aw"]
+patterns = ["auto(caller_saved", "E0303", "live_across"]
+
+# ---- Section 8: Functions, ABIs, Calls, Control Flow, Pseudo-Ops ----
+[[rule]]
+id = "aw.abi.contract"
+tests = ["tests/unit/test_tables.cpp", "tests/unit/test_object.cpp"]
+patterns = ["sysv64", "win64", "aapcs64", "apple_arm64", "win_arm64"]
+
+[[rule]]
+id = "aw.abi.parallel_call"
+tests = ["tests/unit/test_regressions.cpp", "tests/e2e/basic_math_x86_64.aw"]
+patterns = ["test_chain", "test_mem", "test_3cycle", "call c_sub(rsi, rdi)"]
+
+[[rule]]
+id = "aw.cf.structured"
+tests = ["tests/unit/test_lower.cpp", "tests/e2e/basic_math_x86_64.aw", "tests/e2e/vm_interp_x86_64.aw"]
+patterns = ["if ", "while ", "match "]
+
+[[rule]]
+id = "aw.cf.pseudo_sugar"
+tests = ["tests/unit/test_lower.cpp", "tests/unit/test_regressions.cpp", "tests/e2e/basic_math_x86_64.aw"]
+patterns = ["zero ", "save x19, x20", "restore x19, x20"]
+
+# ---- Section 9: Formal Static Verification ----
+[[rule]]
+id = "aw.stack.merge_depth"
+tests = ["tests/unit/test_verify.cpp", "tests/diagnostics/err_stack_merge.aw"]
+patterns = ["E0401"]
+
+[[rule]]
+id = "aw.stack.call_align"
+tests = ["tests/unit/test_verify.cpp"]
+patterns = ["E0402"]
+
+[[rule]]
+id = "aw.stack.callee_saved"
+tests = ["tests/unit/test_verify.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["E0403", "bad_restore"]
+
+[[rule]]
+id = "aw.stack.exit_depth"
+tests = ["tests/unit/test_regressions.cpp"]
+patterns = ["E0404"]
+
+[[rule]]
+id = "aw.stack.frame_locals"
+tests = ["tests/unit/test_lower.cpp", "tests/e2e/basic_math_x86_64.aw"]
+patterns = ["local ", "frame(auto)"]
+
+[[rule]]
+id = "aw.ctx.contract"
+tests = ["tests/unit/test_phase5_6.cpp", "tests/diagnostics/err_context_exit.aw"]
+patterns = ["context ", "handler ", "E0405"]
+
+[[rule]]
+id = "aw.live.initialized"
+tests = ["tests/unit/test_verify.cpp"]
+patterns = ["E0500"]
+
+[[rule]]
+id = "aw.live.clobber_invalidation"
+tests = ["tests/unit/test_verify.cpp", "tests/unit/test_regressions.cpp", "tests/diagnostics/err_clobber.aw"]
+patterns = ["E0501", "sys_clob"]
+
+[[rule]]
+id = "aw.flags.handle_clobber"
+tests = ["tests/unit/test_verify.cpp", "tests/diagnostics/err_flags_clobbered.aw"]
+patterns = ["E0502"]
+
+[[rule]]
+id = "aw.flags.undef_bit"
+tests = ["tests/unit/test_verify.cpp"]
+patterns = ["E0503", "good_cf"]
+
+[[rule]]
+id = "aw.result.must_check"
+tests = ["tests/unit/test_verify.cpp", "tests/diagnostics/err_must_check.aw"]
+patterns = ["E0504", "must_check", "ignore_result"]
+
+[[rule]]
+id = "aw.own.linear_no_leak"
+tests = ["tests/unit/test_phase5_6.cpp", "tests/unit/test_regressions.cpp", "tests/diagnostics/err_ownership_leak.aw"]
+patterns = ["E0600", "leak_overwrite"]
+
+[[rule]]
+id = "aw.own.use_after_consume"
+tests = ["tests/unit/test_phase5_6.cpp"]
+patterns = ["E0601", "consume<"]
+
+[[rule]]
+id = "aw.refine.nonnull_branch"
+tests = ["tests/unit/test_phase5_6.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["E0602", "bare_test"]
+
+[[rule]]
+id = "aw.conc.atomic_field"
+tests = ["tests/unit/test_phase5_6.cpp"]
+patterns = ["E0603", "atomic<"]
+
+[[rule]]
+id = "aw.conc.guarded_lock"
+tests = ["tests/unit/test_phase5_6.cpp", "tests/diagnostics/err_concurrency.aw"]
+patterns = ["E0604", "guarded("]
+
+[[rule]]
+id = "aw.conc.lock_balance"
+tests = ["tests/unit/test_phase5_6.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["E0605", "branch_leak"]
+
+# ---- Section 10: Escape Hatches, Opt, Lints ----
+[[rule]]
+id = "aw.escape.unchecked_raw"
+tests = ["tests/unit/test_verify.cpp", "tests/unit/test_frontend.cpp"]
+patterns = ["unchecked(", "raw_asm"]
+
+[[rule]]
+id = "aw.opt.safe_passes"
+tests = ["tests/unit/test_opt_lint.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["OptInOptimizerPass", "keep_flags", "cold_then"]
+
+[[rule]]
+id = "aw.lint.partial_reg"
+tests = ["tests/unit/test_opt_lint.cpp"]
+patterns = ["W0001"]
+
+[[rule]]
+id = "aw.lint.zero_idiom"
+tests = ["tests/unit/test_opt_lint.cpp"]
+patterns = ["W0002"]
+
+[[rule]]
+id = "aw.lint.self_move"
+tests = ["tests/unit/test_opt_lint.cpp"]
+patterns = ["W0003"]
+
+[[rule]]
+id = "aw.lint.unreachable"
+tests = ["tests/unit/test_opt_lint.cpp"]
+patterns = ["W0004"]
+
+# ---- Section 11: Encoding & Object Emission ----
+[[rule]]
+id = "aw.enc.isa_match"
+tests = ["tests/unit/test_encode.cpp", "tests/unit/test_regressions.cpp", "tools/diff_encode_test.py"]
+patterns = ["E0700", "X86_64_CASES", "AARCH64_CASES"]
+
+[[rule]]
+id = "aw.enc.range_bounds"
+tests = ["tests/unit/test_regressions.cpp"]
+patterns = ["E0701"]
+
+[[rule]]
+id = "aw.enc.label_resolve"
+tests = ["tests/unit/test_object.cpp", "tests/unit/test_regressions.cpp"]
+patterns = ["rec", "layout_and_encode"]
+
+[[rule]]
+id = "aw.obj.format_unwind"
+tests = ["tests/unit/test_object.cpp", "tests/e2e/basic_math_x86_64.aw"]
+patterns = ["ELF64", "MachO64", "COFF64", ".eh_frame", ".debug_info", ".pdata", ".xdata"]
