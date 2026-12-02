@@ -1,0 +1,367 @@
+# asmwise Formal Concrete Grammar (PEG — Single Source of Truth)
+#
+# Executable Parsing Expression Grammar verified directly in CI by
+# tools/check_grammar.py against all test fixtures, documentation code blocks,
+# negative syntax cases, and grammar-guided differential fuzzing vs asmwise.
+#
+# Conventions:
+#   WS  = optional whitespace including newlines and comments
+#   HS  = optional horizontal whitespace (spaces, tabs, block comments; no '\n')
+#   EOL = end of statement line (HS followed by newline, '}', or EOF)
+#   Ordered choice `/` matches the first succeeding alternative (PEG semantics).
+
+File             <- WS (Decl (WS Decl)*)? WS EOF
+
+# ---- Top-Level Declarations ----
+
+Decl             <- ImportDecl
+                  / ComptimeIfDecl
+                  / StaticAssertDecl
+                  / PubExternDecl
+
+PubExternDecl    <- (KW_pub HS)? (KW_extern HS)? (
+                      ConstDecl
+                    / StructDecl
+                    / UnionDecl
+                    / EnumDecl
+                    / BitstructDecl
+                    / StaticDecl
+                    / FnDecl
+                    / ContextDecl
+                    / HandlerDecl
+                    / MacroDecl
+                    )
+
+ImportDecl       <- KW_import HS StringLit
+
+ConstDecl        <- KW_const HS Ident (HS ':' HS TypeExpr)? HS '=' WS Expr
+
+StaticAssertDecl <- KW_static_assert HS Expr (HS ',' WS StringLit)?
+
+StructDecl       <- KW_struct HS Ident (HS StructAttr)* WS '{' WS (StructItem WS)* '}'
+UnionDecl        <- KW_union  HS Ident (HS StructAttr)* WS '{' WS (StructItem WS)* '}'
+
+StructAttr       <- KW_layout HS '(' WS ('explicit' / 'packed' / 'c') WS ')'
+                  / KW_align  HS '(' WS Expr WS ')'
+
+StructItem       <- GuardedBlock / StructField
+GuardedBlock     <- KW_guarded HS '(' WS IdentLike WS ')' WS '{' WS (StructField WS)* '}'
+StructField      <- IdentLike HS ':' HS TypeExpr (HS '@' HS Expr)? (HS ',')?
+
+EnumDecl         <- KW_enum HS Ident (HS ':' HS TypeExpr)? WS '{' WS (EnumVariant WS)* '}'
+EnumVariant      <- Ident (HS '=' HS Expr)? (HS ',')?
+
+BitstructDecl    <- KW_bitstruct HS Ident HS ':' HS TypeExpr WS '{' WS (BitField WS)* '}'
+BitField         <- IdentLike HS ':' HS 'bits' '<' HS ShiftExpr HS '>' HS '@' HS Expr (HS ',')?
+
+StaticDecl       <- KW_static HS (KW_mut HS)? Ident HS ':' HS TypeExpr
+                    (HS KW_section HS '(' WS StringLit WS ')')?
+                    HS '=' WS Expr
+
+FnDecl           <- KW_fn HS Ident WS '(' WS (FnParam (WS ',' WS FnParam)* (WS ',')?)? WS ')'
+                    (WS '->' WS TypeExpr (HS '@' HS IdentLike)?)?
+                    (WS FnAttr)*
+                    (WS Block)?
+
+FnParam          <- IdentLike HS ':' HS TypeExpr (HS '@' HS IdentLike)?
+
+FnAttr           <- KW_abi           HS '(' WS IdentLike WS ')'
+                  / KW_frame         HS '(' WS (KW_auto / 'none' / 'manual') WS ')'
+                  / KW_fails         HS '(' WS Expr WS ')'
+                  / KW_must_check
+                  / KW_optimize
+                  / KW_clobbers      HS '(' WS IdentList WS ')'
+                  / KW_unchecked     HS '(' WS IdentList WS ')'
+                  / KW_acquires      HS '(' WS IdentLike WS ')'
+                  / KW_releases      HS '(' WS IdentLike WS ')'
+                  / KW_requires_lock HS '(' WS IdentLike WS ')'
+
+ContextDecl      <- KW_context HS Ident WS '{' WS (ContextItem WS)* '}'
+ContextItem      <- (KW_pinned / KW_input) HS IdentLike HS ':' HS TypeExpr HS '@' HS IdentLike
+                  / KW_scratch HS ':' HS IdentList
+                  / KW_exit    HS ':' HS IdentList
+                  / 'entry' !IdentCont HS ':' HS IdentLike
+                  / 'stack_alignment' !IdentCont HS ':' HS IntLit
+
+HandlerDecl      <- KW_handler HS Ident HS KW_in HS Ident
+                    (HS KW_unchecked HS '(' WS IdentList WS ')')?
+                    WS Block
+
+MacroDecl        <- KW_macro HS Ident
+                    ('<' WS MacroTypeParam (WS ',' WS MacroTypeParam)* WS '>')?
+                    WS '(' WS (MacroParam (WS ',' WS MacroParam)* (WS ',')?)? WS ')'
+                    (WS KW_clobbers HS '(' WS IdentList WS ')')?
+                    WS Block
+
+MacroTypeParam   <- Ident (HS ':' HS Ident)?
+MacroParam       <- IdentLike HS ':' HS (
+                      KW_reg ('<' WS TypeExpr WS '>')?
+                    / ('register' / 'writable_operand' / 'operand' / 'imm' / 'label' / 'type') !IdentCont
+                      ('<' WS TypeExpr WS '>')?
+                    / TypeExpr
+                    )
+
+ComptimeIfDecl   <- KW_comptime HS KW_if HS Expr WS '{' WS (Decl WS)* '}'
+                    (WS KW_else WS '{' WS (Decl WS)* '}')?
+
+IdentList        <- IdentLike (WS ',' WS IdentLike)*
+
+# ---- Blocks & Statements ----
+
+Block            <- '{' WS (Stmt (WS Stmt)*)? WS '}'
+
+StmtList         <- WS (Stmt (WS Stmt)*)? WS EOF
+
+Stmt             <- LabelStmt
+                  / RegDeclStmt
+                  / LocalDeclStmt
+                  / ScopeStmt
+                  / CallStmt
+                  / ReturnStmt
+                  / IfStmt
+                  / WhileStmt
+                  / LoopStmt
+                  / BreakStmt
+                  / ContinueStmt
+                  / MatchStmt
+                  / UncheckedStmt
+                  / RawAsmStmt
+                  / OptimizeStmt
+                  / ComptimeStmt
+                  / StaticAssertStmt
+                  / AssignSugarStmt
+                  / InstStmt
+
+LabelStmt        <- (DotIdent / Ident) ':'
+
+RegDeclStmt      <- KW_reg HS Ident (HS ':' HS TypeExpr)? HS '=' HS (
+                      KW_auto (HS '(' WS (AutoRegOpt (WS ',' WS AutoRegOpt)*)? WS ')')?
+                    / IdentLike
+                    )
+
+AutoRegOpt       <- 'exclude' !IdentCont HS ':' HS IdentLike (WS ',' WS !('exclude' / 'callee_saved' / 'caller_saved') IdentLike)*
+                  / ('callee_saved' / 'caller_saved') !IdentCont
+
+LocalDeclStmt    <- KW_local HS Ident HS ':' HS TypeExpr (HS KW_align HS '(' WS Expr WS ')')?
+
+ScopeStmt        <- KW_scope WS Block
+
+CallStmt         <- (KW_ignore_result HS)? KW_call HS (DotIdent / Ident)
+                    ('(' HS (Operand (HS ',' HS Operand)*)? HS ')')?
+                    (HS '->' HS Ident)?
+                    (HS KW_else HS (DotIdent / Ident))?
+
+ReturnStmt       <- KW_return
+
+IfStmt           <- KW_if HS Expr (HS (KW_likely / KW_unlikely))? WS Block
+                    (WS KW_else WS (IfStmt / Block))?
+
+WhileStmt        <- KW_while HS Expr WS Block
+
+LoopStmt         <- KW_loop WS Block
+
+BreakStmt        <- KW_break
+
+ContinueStmt     <- KW_continue
+
+MatchStmt        <- KW_match HS Expr WS '{' WS (MatchArm WS)* '}'
+MatchArm         <- (KW_else / Expr) HS '=>' WS (Block / DotIdent / Ident) (HS ',')?
+
+UncheckedStmt    <- KW_unchecked (HS '(' WS IdentList WS ')')? WS Block
+
+RawAsmStmt       <- KW_raw_asm WS Block
+
+OptimizeStmt     <- KW_optimize WS Block
+
+ComptimeStmt     <- KW_comptime HS (
+                      KW_if HS Expr WS Block (WS KW_else WS Block)?
+                    / KW_for HS Ident HS KW_in HS Expr WS Block
+                    )
+
+StaticAssertStmt <- KW_static_assert HS Expr (HS ',' WS StringLit)?
+
+AssignSugarStmt  <- AssignTarget HS AssignOp HS Operand
+AssignTarget     <- Ident ('.' Ident)?
+AssignOp         <- '+=' / '-=' / '&=' / '|=' / '^=' / '=' !'='
+
+InstStmt         <- Mnemonic (
+                      HS '(' HS (Operand (HS ',' HS Operand)*)? HS ')'
+                    / HS Operand (HS ',' HS Operand)*
+                    )?
+                    (HS '->' HS Ident)?
+
+Mnemonic         <- IdentLike ('.' IdentLike)*
+
+# ---- Operands ----
+
+Operand          <- MemOperand
+                  / DotIdent
+                  / ShiftOperand
+                  / '#' HS Expr
+                  / RegSubregOperand
+                  / Expr
+
+MemOperand       <- (MemWidthHint HS)? '[' HS Expr (HS ',' HS '#'? HS Expr)? HS ']'
+                    ('!' / HS ',' HS '#' HS Expr)?
+
+MemWidthHint     <- ('byte' / 'word' / 'dword' / 'qword') !IdentCont
+
+ShiftOperand     <- ('lsl' / 'lsr' / 'asr') !IdentCont HS ('#' HS)? Expr
+
+RegSubregOperand <- Ident '.' ('u64' / 'u32' / 'u16' / 'u8' / 'i64' / 'i32' / 'i16' / 'i8') !IdentCont
+
+# ---- Type Expressions ----
+
+TypeExpr         <- ArrayPrefixType
+                  / FnPtrType
+                  / NamedType
+
+ArrayPrefixType  <- '[' WS TypeExpr (WS (':' / ',') WS Expr / HS Expr)? WS ']'
+
+FnPtrType        <- KW_fn HS '(' WS (TypeExpr (WS ',' WS TypeExpr)*)? WS ')'
+                    (HS '->' HS TypeExpr)?
+                    (HS KW_abi HS '(' WS IdentLike WS ')')?
+
+NamedType        <- (KW_handler / Ident) (
+                      '<' WS (ShiftExpr / TypeExpr) WS '>'
+                    )?
+                    ('[' WS Expr? WS ']')?
+
+# ---- Expressions (Pratt Precedence Levels 1..10, Left-Associative) ----
+
+Expr             <- LogOrExpr
+LogOrExpr        <- LogAndExpr   (HS '||' HS LogAndExpr)*
+LogAndExpr       <- BitOrExpr    (HS '&&' HS BitOrExpr)*
+BitOrExpr        <- BitXorExpr   (HS '|' !'|' HS BitXorExpr)*
+BitXorExpr       <- BitAndExpr   (HS '^' HS BitAndExpr)*
+BitAndExpr       <- EqExpr       (HS '&' !'&' HS EqExpr)*
+EqExpr           <- CmpExpr      (HS ('==' / '!=') HS CmpExpr)*
+CmpExpr          <- ShiftExpr    (HS CmpOp HS ShiftExpr)*
+CmpOp            <- '<=s' / '>=s' / '<s' / '>s'
+                  / '<=u' / '>=u' / '<u' / '>u'
+                  / '<='  / '>='  / '<' !'<' / '>' !'>'
+ShiftExpr        <- AddExpr      (HS ('<<' / '>>') HS AddExpr)*
+AddExpr          <- MulExpr      (HS ('+' / '-') HS MulExpr)*
+MulExpr          <- UnaryExpr    (HS ('*' / '/' / '%') HS UnaryExpr)*
+
+UnaryExpr        <- ('-' / '~' / '!' / '&') HS UnaryExpr
+                  / PostfixExpr
+
+PostfixExpr      <- PrimaryExpr ('.' IdentLike)*
+
+PrimaryExpr      <- AggregateInit
+                  / '(' WS Expr WS ')'
+                  / KW_sizeof   HS '(' WS TypeExpr WS ')'
+                  / KW_alignof  HS '(' WS TypeExpr WS ')'
+                  / KW_offsetof HS '(' WS TypeExpr WS ',' WS IdentLike WS ')'
+                  / KW_fields   HS '(' WS TypeExpr WS ')'
+                  / FloatLit
+                  / IntLit
+                  / StringLit
+                  / CharLit
+                  / KW_true
+                  / KW_false
+                  / KW_null
+                  / Ident
+
+AggregateInit    <- '{' WS (InitField (WS ',' WS InitField)* (WS ',')?)? WS '}'
+InitField        <- '..' HS ('zero' !IdentCont / Expr)
+                  / IdentLike HS ':' WS Expr
+                  / Expr (HS ':' WS Expr)?
+
+# ---- Lexical Productions ----
+
+Keyword          <- ( 'requires_lock' / 'ignore_result' / 'static_assert' / 'must_check'
+                    / 'bitstruct' / 'continue' / 'comptime' / 'unchecked' / 'unlikely'
+                    / 'releases' / 'acquires' / 'clobbers' / 'optimize' / 'offsetof'
+                    / 'context' / 'handler' / 'guarded' / 'alignof' / 'section'
+                    / 'raw_asm' / 'extern' / 'struct' / 'layout' / 'static' / 'return'
+                    / 'pinned' / 'likely' / 'sizeof' / 'fields' / 'import' / 'scratch'
+                    / 'union' / 'const' / 'local' / 'scope' / 'while' / 'break' / 'match'
+                    / 'macro' / 'input' / 'frame' / 'fails' / 'false' / 'align'
+                    / 'enum' / 'auto' / 'else' / 'loop' / 'call' / 'exit' / 'null' / 'true'
+                    / 'pub' / 'mut' / 'reg' / 'for' / 'abi'
+                    / 'fn' / 'if' / 'in'
+                    ) !IdentCont
+
+KW_import        <- 'import'        !IdentCont
+KW_pub           <- 'pub'           !IdentCont
+KW_extern        <- 'extern'        !IdentCont
+KW_fn            <- 'fn'            !IdentCont
+KW_struct        <- 'struct'        !IdentCont
+KW_union         <- 'union'         !IdentCont
+KW_enum          <- 'enum'          !IdentCont
+KW_bitstruct     <- 'bitstruct'     !IdentCont
+KW_layout        <- 'layout'        !IdentCont
+KW_const         <- 'const'         !IdentCont
+KW_static        <- 'static'        !IdentCont
+KW_mut           <- 'mut'           !IdentCont
+KW_static_assert <- 'static_assert' !IdentCont
+KW_reg           <- 'reg'           !IdentCont
+KW_auto          <- 'auto'          !IdentCont
+KW_local         <- 'local'         !IdentCont
+KW_scope         <- 'scope'         !IdentCont
+KW_if            <- 'if'            !IdentCont
+KW_else          <- 'else'          !IdentCont
+KW_while         <- 'while'         !IdentCont
+KW_loop          <- 'loop'          !IdentCont
+KW_break         <- 'break'         !IdentCont
+KW_continue      <- 'continue'      !IdentCont
+KW_match         <- 'match'         !IdentCont
+KW_return        <- 'return'        !IdentCont
+KW_call          <- 'call'          !IdentCont
+KW_ignore_result <- 'ignore_result' !IdentCont
+KW_context       <- 'context'       !IdentCont
+KW_handler       <- 'handler'       !IdentCont
+KW_in            <- 'in'            !IdentCont
+KW_macro         <- 'macro'         !IdentCont
+KW_comptime      <- 'comptime'      !IdentCont
+KW_for           <- 'for'           !IdentCont
+KW_pinned        <- 'pinned'        !IdentCont
+KW_input         <- 'input'         !IdentCont
+KW_scratch       <- 'scratch'       !IdentCont
+KW_exit          <- 'exit'          !IdentCont
+KW_abi           <- 'abi'           !IdentCont
+KW_frame         <- 'frame'         !IdentCont
+KW_fails         <- 'fails'         !IdentCont
+KW_must_check    <- 'must_check'    !IdentCont
+KW_clobbers      <- 'clobbers'      !IdentCont
+KW_unchecked     <- 'unchecked'     !IdentCont
+KW_raw_asm       <- 'raw_asm'       !IdentCont
+KW_optimize      <- 'optimize'      !IdentCont
+KW_guarded       <- 'guarded'       !IdentCont
+KW_acquires      <- 'acquires'      !IdentCont
+KW_releases      <- 'releases'      !IdentCont
+KW_requires_lock <- 'requires_lock' !IdentCont
+KW_likely        <- 'likely'        !IdentCont
+KW_unlikely      <- 'unlikely'      !IdentCont
+KW_sizeof        <- 'sizeof'        !IdentCont
+KW_alignof       <- 'alignof'       !IdentCont
+KW_offsetof      <- 'offsetof'      !IdentCont
+KW_fields        <- 'fields'        !IdentCont
+KW_null          <- 'null'          !IdentCont
+KW_true          <- 'true'          !IdentCont
+KW_false         <- 'false'         !IdentCont
+KW_section       <- 'section'       !IdentCont
+KW_align         <- 'align'         !IdentCont
+
+Ident            <- !Keyword IdentStart IdentCont*
+IdentLike        <- IdentStart IdentCont*
+DotIdent         <- '.' IdentStart IdentCont*
+IdentStart       <- [A-Za-z_]
+IdentCont        <- [A-Za-z0-9_]
+
+FloatLit         <- [0-9] [0-9_]* '.' [0-9] [0-9_]* ([eE] [+-]? [0-9_]+)?
+IntLit           <- ('0x' / '0X') [0-9a-fA-F_]+
+                  / ('0b' / '0B') [01_]+
+                  / ('0o' / '0O') [0-7_]+
+                  / [0-9] [0-9_]*
+
+StringLit        <- '"' ('\\' . / !["\n] .)* '"'
+CharLit          <- "'" ('\\' . / !['\n] .) "'"
+
+WS               <- ([ \t\r\n] / LineComment / BlockComment)*
+HS               <- ([ \t\r] / BlockComment)*
+LineComment      <- (';' / '//') (!'\n' .)*
+BlockComment     <- '/*' (!'*/' .)* '*/'
+EOF              <- !.

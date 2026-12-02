@@ -13,6 +13,7 @@ struct CliOptions {
     TargetTriple target = TargetTriple::host_default();
     std::vector<std::string> include_dirs;
     bool check_only = false;
+    bool check_syntax = false;
     bool emit_asm = false;
     bool dump_ast = false;
     bool dump_hir = false;
