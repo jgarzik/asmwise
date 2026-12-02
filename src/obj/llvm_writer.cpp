@@ -272,6 +272,16 @@ std::optional<llvm::MCFixupKind> map_aarch64_fixup_kind(RelocType rt,
     }
 }
 
+void emit_raw_bytes(llvm::MCObjectStreamer& streamer, llvm::StringRef data, bool is_code) {
+    if (is_code) {
+        // Bypass target-specific data mapping hooks (e.g., AArch64ELFStreamer emitting `$d`
+        // inside `.text`) because these bytes are pre-encoded machine instructions.
+        streamer.MCObjectStreamer::emitBytes(data);
+    } else {
+        streamer.emitBytes(data);
+    }
+}
+
 // Emit a byte chunk with relocations portably across LLVM 18..23+.
 // Byte-replacing relocations (Abs64, Abs32, X86_PC32) use public MCStreamer::emitValue,
 // completely avoiding FK_PCRel_4 (removed in LLVM 21+). In-place AArch64 instruction
@@ -279,7 +289,8 @@ std::optional<llvm::MCFixupKind> map_aarch64_fixup_kind(RelocType rt,
 void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
                             const llvm::MCAsmBackend& mab, const ObjectFile& obj,
                             std::span<const uint8_t> bytes,
-                            std::span<const Relocation> relocs, uint64_t base_offset) {
+                            std::span<const Relocation> relocs, uint64_t base_offset,
+                            bool is_code = false) {
     if (bytes.empty()) return;
 
     std::vector<const Relocation*> active;
@@ -289,8 +300,9 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
         }
     }
     if (active.empty()) {
-        streamer.emitBytes(
-            llvm::StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        emit_raw_bytes(streamer,
+                       llvm::StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                       is_code);
         return;
     }
 
@@ -304,8 +316,10 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
         if (local_off < cursor) continue;
 
         if (local_off > cursor) {
-            streamer.emitBytes(llvm::StringRef(
-                reinterpret_cast<const char*>(bytes.data() + cursor), local_off - cursor));
+            emit_raw_bytes(streamer,
+                           llvm::StringRef(reinterpret_cast<const char*>(bytes.data() + cursor),
+                                           local_off - cursor),
+                           is_code);
             cursor = local_off;
         }
 
@@ -382,8 +396,11 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
                     if (fk.has_value()) {
                         emit_patched_insn_bytes(streamer, bytes.data() + local_off, 4, expr, *fk);
                     } else {
-                        streamer.emitBytes(llvm::StringRef(
-                            reinterpret_cast<const char*>(bytes.data() + local_off), 4));
+                        emit_raw_bytes(
+                            streamer,
+                            llvm::StringRef(
+                                reinterpret_cast<const char*>(bytes.data() + local_off), 4),
+                            is_code);
                     }
                     cursor = local_off + 4;
                 }
@@ -392,8 +409,10 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
     }
 
     if (cursor < bytes.size()) {
-        streamer.emitBytes(llvm::StringRef(
-            reinterpret_cast<const char*>(bytes.data() + cursor), bytes.size() - cursor));
+        emit_raw_bytes(streamer,
+                       llvm::StringRef(reinterpret_cast<const char*>(bytes.data() + cursor),
+                                       bytes.size() - cursor),
+                       is_code);
     }
 }
 
@@ -622,9 +641,14 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     streamer->switchSection(mofi->getTextSection());
     llvm::MCSymbol* text_start = ctx.createTempSymbol("text_start");
     streamer->emitLabel(text_start);
+    if (obj.arch == gen::ArchKind::AArch64 && obj.format == ObjectFormat::ELF64) {
+        // ELF for ARM64 requires a `$x` mapping symbol so disassemblers decode `.text` as A64.
+        llvm::MCSymbol* map_x = ctx.getOrCreateSymbol("$x");
+        streamer->emitLabel(map_x);
+    }
 
     for (const auto& fn : obj.functions) {
-        streamer->emitValueToAlignment(llvm::Align(16));
+        streamer->emitCodeAlignment(llvm::Align(16), sti.get());
         llvm::MCSymbol* fsym = ctx.getOrCreateSymbol(mangle_symbol(obj, fn.name));
         if (fn.is_global) {
             streamer->emitSymbolAttribute(fsym, llvm::MCSA_Global);
@@ -736,7 +760,7 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
                 std::span<const uint8_t> slice{
                     obj.text_bytes.data() + fn.start_offset + a, static_cast<std::size_t>(b - a)};
                 emit_bytes_with_relocs(*streamer, ctx, *mab_ptr, obj, slice,
-                                       obj.text_relocs, fn.start_offset + a);
+                                       obj.text_relocs, fn.start_offset + a, /*is_code=*/true);
             }
         }
         emit_cfi_at(fn.size);
