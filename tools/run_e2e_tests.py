@@ -91,6 +91,11 @@ def run_native_c_interop(
     if r3.returncode != 0:
         print(f"[E2E FAIL] run {aw_file.name} rc={r3.returncode}:\n{r3.stdout}{r3.stderr}",
               file=sys.stderr)
+        dis = shutil.which("llvm-objdump") or shutil.which("objdump")
+        if dis:
+            rd = run_cmd([dis, "-d", "-r", str(obj_out)])
+            if rd.stdout:
+                print(f"--- {dis} -d -r {obj_out.name} ---\n{rd.stdout}", file=sys.stderr)
         return False
     return True
 
