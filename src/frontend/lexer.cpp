@@ -211,12 +211,13 @@ std::vector<Token> Lexer::tokenize() {
             continue;
         }
         if (c == '.' && is_ident_start(peek(1))) {
-            // Distinguish `.local_label` at start of line / after comma/ws vs `obj.field`.
-            bool after_value = !tokens.empty() &&
-                               (tokens.back().kind == TokenKind::Ident ||
-                                tokens.back().kind == TokenKind::RParen ||
-                                tokens.back().kind == TokenKind::RBracket);
-            if (!after_value) {
+            // Adjacent `.field` (no whitespace after Ident/)/]) vs whitespace-separated `.local_label`.
+            bool attached_member =
+                !tokens.empty() && tokens.back().span.end() == start &&
+                (tokens.back().kind == TokenKind::Ident ||
+                 tokens.back().kind == TokenKind::RParen ||
+                 tokens.back().kind == TokenKind::RBracket);
+            if (!attached_member) {
                 tokens.push_back(lex_dot_ident());
                 continue;
             }

@@ -1073,15 +1073,11 @@ OperandId Parser::parse_operand() {
 TypeExprId Parser::parse_type() {
     SourceSpan start = cur().span;
 
-    // Array type: `[T; N]`
+    // Array type: `[T : N]` or `[T, N]`
     if (match_tok(TokenKind::LBracket)) {
         TypeExprId elem = parse_type();
         ExprId len = ExprId::invalid();
-        if (match_tok(TokenKind::Colon) || (check(TokenKind::Ident) && cur().text == ";")) {
-            advance();
-        }
-        // Note: ';' starts an asm comment in our lexer, so array syntax supports `[T, N]` or `[T : N]`!
-        if (match_tok(TokenKind::Comma)) {
+        if (match_tok(TokenKind::Colon) || match_tok(TokenKind::Comma)) {
             len = parse_expr();
         } else if (!check(TokenKind::RBracket)) {
             len = parse_expr();

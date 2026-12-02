@@ -1,0 +1,320 @@
+#include "sema/macro_expand.hpp"
+
+#include "core/overloaded.hpp"
+#include "diag_table.hpp"
+
+#include <format>
+
+namespace aw::sema {
+
+MacroExpander::MacroExpander(fe::AstContext& ast, HirModule& hir, ComptimeEval& ct,
+                             StringInterner& interner, DiagEngine& diag)
+    : ast_(ast), hir_(hir), ct_(ct), interner_(interner), diag_(diag) {}
+
+bool MacroExpander::validate_macro_arg(const fe::MacroParam& param, fe::OperandId arg_id) const {
+    if (!arg_id.is_valid()) return false;
+    const auto& op = ast_.operands[arg_id];
+    switch (param.kind) {
+        case fe::MacroParamKind::Reg:
+            return std::holds_alternative<fe::RegOrSymOp>(op.kind);
+        case fe::MacroParamKind::WritableOperand:
+            return std::holds_alternative<fe::RegOrSymOp>(op.kind) ||
+                   std::holds_alternative<fe::MemOp>(op.kind);
+        case fe::MacroParamKind::Imm:
+            return std::holds_alternative<fe::ImmOp>(op.kind);
+        case fe::MacroParamKind::Label:
+            return std::holds_alternative<fe::LabelOp>(op.kind) ||
+                   std::holds_alternative<fe::RegOrSymOp>(op.kind);
+        case fe::MacroParamKind::Operand:
+        case fe::MacroParamKind::Type:
+        case fe::MacroParamKind::Any:
+            return true;
+    }
+    return true;
+}
+
+fe::ExprId MacroExpander::subst_expr(
+    fe::ExprId eid, const std::unordered_map<std::string_view, fe::OperandId>& op_subst) {
+    if (!eid.is_valid()) return eid;
+    const fe::ExprNode orig = ast_.exprs[eid];
+    return match(
+        orig.kind,
+        [&](const fe::IdentExpr& id) -> fe::ExprId {
+            if (auto it = op_subst.find(id.name); it != op_subst.end()) {
+                const auto& repl = ast_.operands[it->second];
+                if (auto* r = std::get_if<fe::RegOrSymOp>(&repl.kind)) {
+                    return ast_.exprs.emplace(fe::ExprNode{orig.span, fe::IdentExpr{r->name}});
+                }
+                if (auto* im = std::get_if<fe::ImmOp>(&repl.kind)) {
+                    return im->expr;
+                }
+            }
+            return eid;
+        },
+        [&](const fe::FieldExpr& f) -> fe::ExprId {
+            fe::ExprId b = subst_expr(f.base, op_subst);
+            return ast_.exprs.emplace(fe::ExprNode{orig.span, fe::FieldExpr{b, f.field}});
+        },
+        [&](const fe::BinaryExpr& b) -> fe::ExprId {
+            fe::ExprId l = subst_expr(b.lhs, op_subst);
+            fe::ExprId r = subst_expr(b.rhs, op_subst);
+            return ast_.exprs.emplace(fe::ExprNode{orig.span, fe::BinaryExpr{b.op, l, r}});
+        },
+        [&](const fe::UnaryExpr& u) -> fe::ExprId {
+            fe::ExprId s = subst_expr(u.operand, op_subst);
+            return ast_.exprs.emplace(fe::ExprNode{orig.span, fe::UnaryExpr{u.op, s}});
+        },
+        [&](const auto&) -> fe::ExprId { return eid; });
+}
+
+fe::OperandId MacroExpander::subst_operand(
+    fe::OperandId oid,
+    const std::unordered_map<std::string_view, fe::OperandId>& op_subst,
+    const std::unordered_map<std::string_view, std::string_view>& lbl_subst) {
+    if (!oid.is_valid()) return oid;
+    const fe::OperandNode orig = ast_.operands[oid];
+    return match(
+        orig.kind,
+        [&](const fe::RegOrSymOp& r) -> fe::OperandId {
+            if (auto it = op_subst.find(r.name); it != op_subst.end()) {
+                if (r.subreg.empty()) return it->second;
+                if (auto* base = std::get_if<fe::RegOrSymOp>(&ast_.operands[it->second].kind)) {
+                    return ast_.operands.emplace(
+                        fe::OperandNode{orig.span, fe::RegOrSymOp{base->name, r.subreg}});
+                }
+                return it->second;
+            }
+            return oid;
+        },
+        [&](const fe::LabelOp& l) -> fe::OperandId {
+            if (auto it = lbl_subst.find(l.name); it != lbl_subst.end()) {
+                return ast_.operands.emplace(fe::OperandNode{orig.span, fe::LabelOp{it->second}});
+            }
+            if (auto it = op_subst.find(l.name); it != op_subst.end()) return it->second;
+            return oid;
+        },
+        [&](const fe::MemOp& m) -> fe::OperandId {
+            fe::MemOp nm = m;
+            nm.addr = subst_expr(m.addr, op_subst);
+            if (m.post_imm.is_valid()) nm.post_imm = subst_expr(m.post_imm, op_subst);
+            return ast_.operands.emplace(fe::OperandNode{orig.span, nm});
+        },
+        [&](const fe::ImmOp& im) -> fe::OperandId {
+            fe::ExprId ne = subst_expr(im.expr, op_subst);
+            return ast_.operands.emplace(fe::OperandNode{orig.span, fe::ImmOp{ne}});
+        },
+        [&](const fe::ShiftOp& sh) -> fe::OperandId {
+            fe::ExprId ne = subst_expr(sh.amount, op_subst);
+            return ast_.operands.emplace(fe::OperandNode{orig.span, fe::ShiftOp{sh.kind, ne}});
+        });
+}
+
+fe::StmtId MacroExpander::clone_stmt_with_subst(
+    fe::StmtId sid,
+    const std::unordered_map<std::string_view, fe::OperandId>& op_subst,
+    const std::unordered_map<std::string_view, std::string_view>& lbl_subst) {
+    const fe::StmtNode orig = ast_.stmts[sid];
+    return match(
+        orig.kind,
+        [&](const fe::LabelStmt& l) -> fe::StmtId {
+            std::string_view name = l.name;
+            if (auto it = lbl_subst.find(l.name); it != lbl_subst.end()) name = it->second;
+            return ast_.stmts.emplace(fe::StmtNode{orig.span, fe::LabelStmt{name}});
+        },
+        [&](const fe::InstStmt& is) -> fe::StmtId {
+            std::vector<fe::OperandId> ops;
+            for (fe::OperandId oid : ast_.operand_lists.get(is.operands)) {
+                ops.push_back(subst_operand(oid, op_subst, lbl_subst));
+            }
+            fe::InstStmt nis = is;
+            nis.operands = ast_.operand_lists.add(ops);
+            return ast_.stmts.emplace(fe::StmtNode{orig.span, nis});
+        },
+        [&](const fe::ScopeStmt& sc) -> fe::StmtId {
+            std::vector<fe::StmtId> inner;
+            for (fe::StmtId c : ast_.stmt_lists.get(sc.body)) {
+                inner.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
+            }
+            return ast_.stmts.emplace(
+                fe::StmtNode{orig.span, fe::ScopeStmt{ast_.stmt_lists.add(inner)}});
+        },
+        [&](const fe::CallStmt& cs) -> fe::StmtId {
+            fe::CallStmt ncs = cs;
+            std::vector<fe::OperandId> args;
+            for (fe::OperandId oid : ast_.operand_lists.get(cs.args)) {
+                args.push_back(subst_operand(oid, op_subst, lbl_subst));
+            }
+            ncs.args = ast_.operand_lists.add(args);
+            if (!ncs.else_label.empty()) {
+                if (auto it = lbl_subst.find(ncs.else_label); it != lbl_subst.end()) {
+                    ncs.else_label = it->second;
+                }
+            }
+            return ast_.stmts.emplace(fe::StmtNode{orig.span, ncs});
+        },
+        [&](const fe::IfStmt& ifs) -> fe::StmtId {
+            fe::IfStmt nifs = ifs;
+            nifs.cond = subst_expr(ifs.cond, op_subst);
+            std::vector<fe::StmtId> tb, eb;
+            for (fe::StmtId c : ast_.stmt_lists.get(ifs.then_body)) {
+                tb.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
+            }
+            for (fe::StmtId c : ast_.stmt_lists.get(ifs.else_body)) {
+                eb.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
+            }
+            nifs.then_body = ast_.stmt_lists.add(tb);
+            nifs.else_body = ast_.stmt_lists.add(eb);
+            return ast_.stmts.emplace(fe::StmtNode{orig.span, nifs});
+        },
+        [&](const fe::AssignSugarStmt& as) -> fe::StmtId {
+            return ast_.stmts.emplace(fe::StmtNode{
+                orig.span,
+                fe::AssignSugarStmt{subst_operand(as.dst, op_subst, lbl_subst), as.op,
+                                    subst_operand(as.rhs, op_subst, lbl_subst)},
+            });
+        },
+        [&](const auto&) -> fe::StmtId { return sid; });
+}
+
+void MacroExpander::expand_stmts(std::span<const fe::StmtId> in, std::vector<fe::StmtId>& out,
+                                 uint32_t depth) {
+    for (fe::StmtId sid : in) {
+        const fe::StmtNode node = ast_.stmts[sid];
+
+        if (auto* sa = std::get_if<fe::StaticAssertStmt>(&node.kind)) {
+            auto res = ct_.eval_bool(sa->cond);
+            if (res.has_value() && !*res) {
+                diag_.error(gen::diag_id(gen::DiagCode::E0111), node.span,
+                            sa->message.empty() ? "static_assert failed"
+                                                : std::string(sa->message));
+            }
+            continue;
+        }
+
+        if (auto* cif = std::get_if<fe::ComptimeIfStmt>(&node.kind)) {
+            auto res = ct_.eval_bool(cif->cond);
+            if (res.has_value()) {
+                auto branch = *res ? ast_.stmt_lists.get(cif->then_body)
+                                   : ast_.stmt_lists.get(cif->else_body);
+                expand_stmts(branch, out, depth);
+            }
+            continue;
+        }
+
+        if (auto* cfor = std::get_if<fe::ComptimeForStmt>(&node.kind)) {
+            if (auto* fe_fields = std::get_if<fe::FieldsExpr>(&ast_.exprs[cfor->iterable].kind)) {
+                TypeArena copy = hir_.types;
+                TypeId ty = ct_.resolve_type_expr(fe_fields->type, copy);
+                if (ty.is_valid()) {
+                    if (auto* st = std::get_if<StructType>(&copy.get(ty).kind)) {
+                        for (const auto& f : st->fields) {
+                            ct_.push_field_var(std::string(cfor->var_name),
+                                               ComptimeFieldBinding{f.name, f.offset, f.size});
+                            // Materialize any comptime expressions inside body for this iteration.
+                            expand_stmts(ast_.stmt_lists.get(cfor->body), out, depth);
+                            ct_.pop_field_var(std::string(cfor->var_name));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Check if InstStmt invokes a defined semantic macro!
+        if (auto* is = std::get_if<fe::InstStmt>(&node.kind)) {
+            if (auto it = hir_.macros.find(std::string(is->mnemonic)); it != hir_.macros.end()) {
+                if (depth >= kMaxMacroDepth) {
+                    diag_.error(gen::diag_id(gen::DiagCode::E0121), node.span,
+                                std::format("macro '{}' exceeded recursion depth limit",
+                                            is->mnemonic));
+                    continue;
+                }
+                const fe::MacroDecl* mac = it->second;
+                auto args = ast_.operand_lists.get(is->operands);
+                if (args.size() != mac->params.size()) {
+                    diag_.error(gen::diag_id(gen::DiagCode::E0120), node.span,
+                                std::format("macro '{}' expects {} argument(s), got {}",
+                                            mac->name, mac->params.size(), args.size()));
+                    continue;
+                }
+                std::unordered_map<std::string_view, fe::OperandId> op_subst;
+                bool ok = true;
+                for (std::size_t i = 0; i < args.size(); ++i) {
+                    if (!validate_macro_arg(mac->params[i], args[i])) {
+                        diag_.error(
+                            gen::diag_id(gen::DiagCode::E0122), ast_.operands[args[i]].span,
+                            std::format("macro '{}' argument '{}' does not satisfy parameter kind",
+                                        mac->name, mac->params[i].name));
+                        ok = false;
+                    }
+                    op_subst[mac->params[i].name] = args[i];
+                }
+                if (!ok) continue;
+
+                // Hygiene: rename internal labels defined in macro body
+                uint32_t hid = ++hygiene_counter_;
+                std::unordered_map<std::string_view, std::string_view> lbl_subst;
+                auto body_stmts = ast_.stmt_lists.get(mac->body);
+                for (fe::StmtId bs : body_stmts) {
+                    if (auto* ls = std::get_if<fe::LabelStmt>(&ast_.stmts[bs].kind)) {
+                        std::string fresh = std::format(".__m{}_{}", hid, ls->name);
+                        lbl_subst[ls->name] = interner_.view(interner_.intern(fresh));
+                    }
+                }
+
+                std::vector<fe::StmtId> cloned;
+                for (fe::StmtId bs : body_stmts) {
+                    fe::StmtId cs = clone_stmt_with_subst(bs, op_subst, lbl_subst);
+                    cloned.push_back(cs);
+                }
+
+                std::size_t before = out.size();
+                expand_stmts(cloned, out, depth + 1);
+
+                // Attach declared macro clobbers to the last expanded statement for liveness/flag checking
+                if (!mac->clobbers.empty() && out.size() > before) {
+                    HirMacroEffect eff;
+                    for (auto c : mac->clobbers) eff.clobbers.emplace_back(c);
+                    hir_.stmt_macro_effects[out.back().raw] = std::move(eff);
+                }
+                continue;
+            }
+        }
+
+        // Recursively expand nested blocks (`scope`, `if`, `while`, `loop`, `unchecked`, `optimize`)
+        if (auto* sc = std::get_if<fe::ScopeStmt>(&node.kind)) {
+            std::vector<fe::StmtId> inner;
+            expand_stmts(ast_.stmt_lists.get(sc->body), inner, depth);
+            ast_.stmts[sid].kind = fe::ScopeStmt{ast_.stmt_lists.add(inner)};
+        } else if (auto* ifs = std::get_if<fe::IfStmt>(&node.kind)) {
+            std::vector<fe::StmtId> tb, eb;
+            expand_stmts(ast_.stmt_lists.get(ifs->then_body), tb, depth);
+            expand_stmts(ast_.stmt_lists.get(ifs->else_body), eb, depth);
+            fe::IfStmt copy = *ifs;
+            copy.then_body = ast_.stmt_lists.add(tb);
+            copy.else_body = ast_.stmt_lists.add(eb);
+            ast_.stmts[sid].kind = copy;
+        } else if (auto* ws = std::get_if<fe::WhileStmt>(&node.kind)) {
+            std::vector<fe::StmtId> body;
+            expand_stmts(ast_.stmt_lists.get(ws->body), body, depth);
+            ast_.stmts[sid].kind = fe::WhileStmt{ws->cond, ast_.stmt_lists.add(body)};
+        } else if (auto* ls = std::get_if<fe::LoopStmt>(&node.kind)) {
+            std::vector<fe::StmtId> body;
+            expand_stmts(ast_.stmt_lists.get(ls->body), body, depth);
+            ast_.stmts[sid].kind = fe::LoopStmt{ast_.stmt_lists.add(body)};
+        } else if (auto* us = std::get_if<fe::UncheckedStmt>(&node.kind)) {
+            std::vector<fe::StmtId> body;
+            expand_stmts(ast_.stmt_lists.get(us->body), body, depth);
+            fe::UncheckedStmt copy = *us;
+            copy.body = ast_.stmt_lists.add(body);
+            ast_.stmts[sid].kind = std::move(copy);
+        } else if (auto* os = std::get_if<fe::OptimizeStmt>(&node.kind)) {
+            std::vector<fe::StmtId> body;
+            expand_stmts(ast_.stmt_lists.get(os->body), body, depth);
+            ast_.stmts[sid].kind = fe::OptimizeStmt{ast_.stmt_lists.add(body)};
+        }
+        out.push_back(sid);
+    }
+}
+
+}  // namespace aw::sema

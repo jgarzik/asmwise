@@ -13,6 +13,11 @@ CXXFLAGS_COMMON := -std=c++23 -fno-exceptions -fno-rtti \
                    -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-sign-conversion \
                    -Isrc -I$(GEN_DIR) -I.
 
+ifeq ($(filter clang%,$(notdir $(CXX))),)
+    # GCC 13 emits false-positive -Wmaybe-uninitialized inside libstdc++ std::variant<std::string> at -O3
+    CXXFLAGS_COMMON += -Wno-maybe-uninitialized
+endif
+
 ifeq ($(BUILD),release)
     CXXFLAGS_MODE := -O3 -DNDEBUG
 else
