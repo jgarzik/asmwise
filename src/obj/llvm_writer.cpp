@@ -392,11 +392,18 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
                 if (local_off + 4 <= bytes.size()) {
                     if (obj.format == ObjectFormat::MachO64) {
                         // Mach-O disallows `(undef_sym - here)` subtraction; emit a native
-                        // 4-byte PC-relative fixup directly (MachOObjectWriter adds +4 to
-                        // the fixup value, so passing `add` = -4 yields exact 0x00000000).
-                        if (add != 0) {
+                        // 4-byte PC-relative fixup directly. `r.addend` uses the ELF/COFF
+                        // convention (-4 for x86-64 RIP = field + 4). LLVM <21's FK_PCRel_4
+                        // Mach-O writer adds +4 internally, whereas LLVM 21+'s FK_Data_4
+                        // (PCRel=true) writes the addend verbatim (so Mach-O needs add + 4).
+#if LLVM_VERSION_MAJOR < 21
+                        int64_t macho_add = add;
+#else
+                        int64_t macho_add = add + 4;
+#endif
+                        if (macho_add != 0) {
                             expr = llvm::MCBinaryExpr::createAdd(
-                                expr, llvm::MCConstantExpr::create(add, ctx), ctx);
+                                expr, llvm::MCConstantExpr::create(macho_add, ctx), ctx);
                         }
                         const uint8_t zeros[4] = {0, 0, 0, 0};
 #if LLVM_VERSION_MAJOR < 21
