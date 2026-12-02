@@ -130,6 +130,19 @@ void emit_cfi_sections_compat(StreamerT& streamer, bool eh, bool debug) {
     }
 }
 
+template <typename CtxT = llvm::MCContext>
+std::unique_ptr<CtxT> make_mc_context(const llvm::Triple& triple, const llvm::MCAsmInfo* mai,
+                                      const llvm::MCRegisterInfo* mri,
+                                      const llvm::MCSubtargetInfo* sti) {
+    if constexpr (requires { CtxT(triple, *mai, mri, sti); }) {
+        return std::make_unique<CtxT>(triple, *mai, mri, sti);
+    } else if constexpr (requires { CtxT(triple, *mai, *mri, *sti); }) {
+        return std::make_unique<CtxT>(triple, *mai, *mri, *sti);
+    } else {
+        return std::make_unique<CtxT>(triple, mai, mri, sti);
+    }
+}
+
 template <typename StreamerT, typename FixupT = llvm::MCFixup>
 void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std::size_t len,
                              const llvm::MCExpr* expr, llvm::MCFixupKind fk,
@@ -163,7 +176,31 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
         streamer.addFixup(expr, fk);
         streamer.appendContents(
             llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
-    } else if constexpr (requires { streamer.getOrCreateDataFragment(); }) {
+    } else if constexpr (requires {
+                             streamer.getOrCreateDataFragment()->appendContents(
+                                 llvm::ArrayRef<char>{});
+                             streamer.getOrCreateDataFragment()->addFixup(
+                                 FixupT::create(0u, expr, fk, is_pcrel));
+                         }) {
+        auto* df = streamer.getOrCreateDataFragment();
+        uint32_t frag_off = static_cast<uint32_t>(df->getContents().size());
+        df->appendContents(llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
+        df->addFixup(FixupT::create(frag_off, expr, fk, is_pcrel));
+    } else if constexpr (requires {
+                             streamer.getOrCreateDataFragment()->addFixup(
+                                 FixupT::create(0u, expr, fk, is_pcrel));
+                         }) {
+        auto* df = streamer.getOrCreateDataFragment();
+        uint32_t frag_off = static_cast<uint32_t>(df->getContents().size());
+        streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
+        df->addFixup(FixupT::create(frag_off, expr, fk, is_pcrel));
+    } else if constexpr (requires {
+                             streamer.getOrCreateDataFragment()->getContents().append(
+                                 static_cast<const char*>(nullptr),
+                                 static_cast<const char*>(nullptr));
+                             streamer.getOrCreateDataFragment()->getFixups().push_back(
+                                 FixupT::create(0u, expr, fk));
+                         }) {
         (void)is_pcrel;
         auto* df = streamer.getOrCreateDataFragment();
         uint32_t frag_off = static_cast<uint32_t>(df->getContents().size());
@@ -535,7 +572,8 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     std::unique_ptr<llvm::MCInstrInfo> mii(target->createMCInstrInfo());
     std::unique_ptr<llvm::MCSubtargetInfo> sti(create_mc_subtarget_info(target, triple, triple_str));
 
-    llvm::MCContext ctx(triple, mai.get(), mri.get(), sti.get());
+    auto ctx_ptr = make_mc_context(triple, mai.get(), mri.get(), sti.get());
+    llvm::MCContext& ctx = *ctx_ptr;
     std::unique_ptr<llvm::MCObjectFileInfo> mofi(
         target->createMCObjectFileInfo(ctx, /*PIC=*/true));
     ctx.setObjectFileInfo(mofi.get());
