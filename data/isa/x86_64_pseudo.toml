@@ -1,0 +1,86 @@
+# Semantic pseudo-instructions for x86-64 (documented deterministic expansions)
+arch = "x86_64"
+
+[[pseudo]]
+name = "zero"
+arity = 1
+description = "Zero a 64-bit or 32-bit GPR via 32-bit xor (clears flags)"
+lowering = "xor_self32"
+
+[[pseudo]]
+name = "zero.noflags"
+arity = 1
+description = "Zero a GPR via mov imm32 without touching RFLAGS"
+lowering = "mov_zero32"
+
+[[pseudo]]
+name = "br.zero"
+arity = 2
+description = "Branch to label if operand == 0 (test + jz)"
+lowering = "test_jz"
+
+[[pseudo]]
+name = "br.nonzero"
+arity = 2
+description = "Branch to label if operand != 0 (test + jnz)"
+lowering = "test_jnz"
+
+[[pseudo]]
+name = "br.eq"
+arity = 3
+description = "Branch to label if op0 == op1 (cmp + je)"
+lowering = "cmp_je"
+
+[[pseudo]]
+name = "br.ne"
+arity = 3
+description = "Branch to label if op0 != op1 (cmp + jne)"
+lowering = "cmp_jne"
+
+[[pseudo]]
+name = "add.checked"
+arity = 3
+description = "Add op0 += op1 and branch on signed overflow (add + jo)"
+lowering = "add_jo"
+
+[[pseudo]]
+name = "save"
+arity = -1
+description = "Push register list left-to-right"
+lowering = "push_list"
+
+[[pseudo]]
+name = "restore"
+arity = -1
+description = "Pop register list right-to-left (reverse of save)"
+lowering = "pop_list_rev"
+
+[[pseudo]]
+name = "swap"
+arity = 2
+description = "Exchange two registers via xchg"
+lowering = "xchg_pair"
+
+[[pseudo]]
+name = "atomic.add"
+arity = 2
+description = "Sequentially consistent atomic add (lock add)"
+lowering = "lock_add"
+
+[[pseudo]]
+name = "atomic.sub"
+arity = 2
+description = "Sequentially consistent atomic sub (lock sub)"
+lowering = "lock_sub"
+
+[[pseudo]]
+name = "atomic.load"
+arity = 2
+description = "Atomic load (mov + acquire barrier semantics)"
+lowering = "atomic_load"
+
+[[pseudo]]
+name = "atomic.store"
+arity = 2
+description = "Atomic store (mov / xchg release semantics)"
+lowering = "atomic_store"

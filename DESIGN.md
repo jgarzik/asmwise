@@ -9,15 +9,15 @@ A strongly typed, statically verified, zero-overhead native assembler for **x86-
 | Area | Decision |
 | --- | --- |
 | **Targets** | `x86_64`, `aarch64` |
-| **Object Formats** | Native **ELF64**, **Mach-O64**, **PE/COFF64** (+ optional `--emit-asm` textual listing) |
+| **Object Formats** | **ELF64**, **Mach-O64**, **PE/COFF64** emitted via **LLVM MC** (`MCObjectStreamer`, avoiding manual `.o` format boilerplate) + optional `--emit-asm` textual listing |
 | **ABIs** | `sysv64`, `win64`, `aapcs64`, `apple_arm64`, `win_arm64`, plus user-defined `context` |
-| **Debug & Unwind** | Default-on **DWARF v5** (`.debug_info`, `.debug_line`, `.eh_frame`), **Win64 SEH** (`.pdata`/`.xdata`), **Mach-O compact unwind** (`__LD,__compact_unwind` / `__TEXT,__eh_frame`) |
+| **Debug & Unwind** | Default-on **DWARF v5** (`.debug_info`, `.debug_line`, `.eh_frame`), **Win64 SEH** (`.pdata`/`.xdata`), **Mach-O compact unwind** (`__LD,__compact_unwind` / `__TEXT,__eh_frame`) via LLVM MC |
 | **Syntax** | Clean modern `.aw` syntax only (no legacy NASM compatibility). Destination-first Intel (x86-64) + ARM UAL (aarch64) with brace-delimited constructs |
 | **Modules** | Semantic `import "path.aw"` (parsed once, deduplicated, exports `pub` decls); 1 TU -> 1 object file + `-I` search paths |
 | **Language Scope (v1)** | Full Phases 1–6 from `notes.md` (registers, types, functions/ABIs, CFG/stack/liveness/clobber/flags/must_check, structured CF, typed calls, pseudo-ops, contexts/handlers, no-spill `auto` regalloc, hygienic typed macros + structured `comptime`, linear ownership, tag refinement, atomic/lock verification) |
 | **Safety Model** | Checked by default inside `fn`/`handler`; granular `unchecked(stack, liveness, flags, locks, ownership)` blocks/attributes and `raw_asm` escape hatches |
 | **Optimization** | Strict by default (exact programmer instructions + mandatory lowering, branch relaxation, static verification + advisory lints); opt-in `-O1` / `optimize` enables safe peephole, DCE, jump threading, encoding selection, hot/cold layout |
-| **Implementation** | C++23 (Clang 18+ & GCC 13+), hand-crafted GNU `Makefile`, zero third-party C++ or Python deps |
+| **Implementation** | C++23 (Clang 18+ & GCC 13+), hand-crafted GNU `Makefile`, LLVM MC for `.o`/unwind/DWARF emission, zero other third-party C++ or Python deps; CI on Linux + macOS + Windows |
 | **Data-Driven Tables** | Literal TOML + CSV data files -> Python 3.12 (`tomllib`/`csv`) -> generated `constexpr` C++23 headers |
 | **CLI** | `asmwise` binary, `.aw` files, target triples (`x86_64-linux-elf`, `aarch64-macos-macho`, `x86_64-windows-coff`, etc.), `--dump-ast/hir/mir/cfg`, `--emit-asm`, `--check`, `-O1`, `-g0` |
 
@@ -111,13 +111,8 @@ asmwise/
 │   │   └── layout.hpp          # Fixpoint section/block layout, branch relaxation, literal pools, final byte emission
 │   ├── obj/
 │   │   ├── object.hpp          # Target-neutral ObjectFile IR (sections, symbols, relocations, unwind, debug)
-│   │   ├── writer_concept.hpp  # ObjectWriter concept
-│   │   ├── dwarf.hpp/.cpp      # DWARF v5 (.debug_info, .debug_abbrev, .debug_line, .debug_str, .eh_frame)
-│   │   ├── seh.hpp/.cpp        # Win64 / WinARM64 SEH (.pdata, .xdata) unwind code builder
-│   │   ├── compact_unwind.hpp/.cpp # Mach-O __LD,__compact_unwind + __TEXT,__eh_frame builder
-│   │   ├── elf64.hpp/.cpp      # ELF64 writer (x86_64 & aarch64 relocs)
-│   │   ├── macho64.hpp/.cpp    # Mach-O64 writer (x86_64 & arm64 relocs, subsection symbols)
-│   │   └── coff64.hpp/.cpp     # PE/COFF64 writer (AMD64 & ARM64 relocs)
+│   │   ├── llvm_writer.hpp/.cpp # LLVM MCObjectStreamer writer (ELF64, Mach-O64, PE/COFF64, DWARF v5, SEH, compact unwind)
+│   │   └── dwarf_info.hpp/.cpp # DWARF v5 .debug_info/.debug_abbrev emitter feeding into LLVM MCStreamer
 │   └── driver/
 │       ├── target.hpp          # TargetTriple parser (arch-os-format + default ABI)
 │       ├── cli.hpp/.cpp        # Argument parser & driver orchestration

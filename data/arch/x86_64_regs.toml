@@ -1,0 +1,39 @@
+# x86-64 architectural register & flag definitions
+arch = "x86_64"
+storage_units = 256  # 16 GPRs * 8 bytes (0..127) + 16 XMM * 1 unit (128..143) + RIP (144)
+xmm_count = 16
+xmm_dwarf_base = 17
+xmm_unit_base = 128
+rip_unit = 144
+rip_dwarf = 16
+
+# 16 x 64-bit GPRs (units 0..127, 8 byte-units per GPR)
+# DWARF regnums per System V AMD64 ABI; SEH regnums per Windows x64 UNWIND_CODE
+gpr_families = [
+    { hw = 0,  r64 = "rax", r32 = "eax",  r16 = "ax",   r8l = "al",   r8h = "ah", dwarf = 0,  seh = 0  },
+    { hw = 1,  r64 = "rcx", r32 = "ecx",  r16 = "cx",   r8l = "cl",   r8h = "ch", dwarf = 2,  seh = 1  },
+    { hw = 2,  r64 = "rdx", r32 = "edx",  r16 = "dx",   r8l = "dl",   r8h = "dh", dwarf = 1,  seh = 2  },
+    { hw = 3,  r64 = "rbx", r32 = "ebx",  r16 = "bx",   r8l = "bl",   r8h = "bh", dwarf = 3,  seh = 3  },
+    { hw = 4,  r64 = "rsp", r32 = "esp",  r16 = "sp",   r8l = "spl",  r8h = "",   dwarf = 7,  seh = 4  },
+    { hw = 5,  r64 = "rbp", r32 = "ebp",  r16 = "bp",   r8l = "bpl",  r8h = "",   dwarf = 6,  seh = 5  },
+    { hw = 6,  r64 = "rsi", r32 = "esi",  r16 = "si",   r8l = "sil",  r8h = "",   dwarf = 4,  seh = 6  },
+    { hw = 7,  r64 = "rdi", r32 = "edi",  r16 = "di",   r8l = "dil",  r8h = "",   dwarf = 5,  seh = 7  },
+    { hw = 8,  r64 = "r8",  r32 = "r8d",  r16 = "r8w",  r8l = "r8b",  r8h = "",   dwarf = 8,  seh = 8  },
+    { hw = 9,  r64 = "r9",  r32 = "r9d",  r16 = "r9w",  r8l = "r9b",  r8h = "",   dwarf = 9,  seh = 9  },
+    { hw = 10, r64 = "r10", r32 = "r10d", r16 = "r10w", r8l = "r10b", r8h = "",   dwarf = 10, seh = 10 },
+    { hw = 11, r64 = "r11", r32 = "r11d", r16 = "r11w", r8l = "r11b", r8h = "",   dwarf = 11, seh = 11 },
+    { hw = 12, r64 = "r12", r32 = "r12d", r16 = "r12w", r8l = "r12b", r8h = "",   dwarf = 12, seh = 12 },
+    { hw = 13, r64 = "r13", r32 = "r13d", r16 = "r13w", r8l = "r13b", r8h = "",   dwarf = 13, seh = 13 },
+    { hw = 14, r64 = "r14", r32 = "r14d", r16 = "r14w", r8l = "r14b", r8h = "",   dwarf = 14, seh = 14 },
+    { hw = 15, r64 = "r15", r32 = "r15d", r16 = "r15w", r8l = "r15b", r8h = "",   dwarf = 15, seh = 15 },
+]
+
+[flags]
+bits = [
+    { name = "CF", bit = 0 },
+    { name = "PF", bit = 1 },
+    { name = "AF", bit = 2 },
+    { name = "ZF", bit = 3 },
+    { name = "SF", bit = 4 },
+    { name = "OF", bit = 5 },
+]

@@ -1,0 +1,74 @@
+# Semantic pseudo-instructions for AArch64 (documented deterministic expansions)
+arch = "aarch64"
+
+[[pseudo]]
+name = "zero"
+arity = 1
+description = "Zero a 64-bit or 32-bit GPR via mov reg, xzr/wzr"
+lowering = "mov_xzr"
+
+[[pseudo]]
+name = "zero.noflags"
+arity = 1
+description = "Zero a GPR without touching NZCV (identical to zero on aarch64)"
+lowering = "mov_xzr"
+
+[[pseudo]]
+name = "br.zero"
+arity = 2
+description = "Branch to label if reg == 0 (cbz)"
+lowering = "cbz"
+
+[[pseudo]]
+name = "br.nonzero"
+arity = 2
+description = "Branch to label if reg != 0 (cbnz)"
+lowering = "cbnz"
+
+[[pseudo]]
+name = "br.eq"
+arity = 3
+description = "Branch to label if op0 == op1 (cmp + b.eq)"
+lowering = "cmp_beq"
+
+[[pseudo]]
+name = "br.ne"
+arity = 3
+description = "Branch to label if op0 != op1 (cmp + b.ne)"
+lowering = "cmp_bne"
+
+[[pseudo]]
+name = "add.checked"
+arity = 3
+description = "Add op0 += op1 and branch on signed overflow (adds + b.vs)"
+lowering = "adds_bvs"
+
+[[pseudo]]
+name = "save"
+arity = -1
+description = "Save registers onto 16-byte aligned stack via stp/str"
+lowering = "stp_list"
+
+[[pseudo]]
+name = "restore"
+arity = -1
+description = "Restore registers from stack in reverse via ldp/ldr"
+lowering = "ldp_list_rev"
+
+[[pseudo]]
+name = "atomic.add"
+arity = 2
+description = "Sequentially consistent atomic add via ldaddal"
+lowering = "ldaddal"
+
+[[pseudo]]
+name = "atomic.load"
+arity = 2
+description = "Acquire atomic load via ldar"
+lowering = "ldar"
+
+[[pseudo]]
+name = "atomic.store"
+arity = 2
+description = "Release atomic store via stlr"
+lowering = "stlr"

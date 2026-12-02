@@ -12,9 +12,9 @@
 
 - **Zero-cost abstractions:** Types, register bindings, flag handles, ownership obligations, and lock contracts vanish completely at assembly time.
 - **Predictable machine code:** Default mode emits the exact instructions you write — no hidden register spills, no surprise rewrites. Safe optimizations are strictly opt-in (`-O1` / `optimize`).
-- **Native multi-target & cross-platform:** Direct table-driven **x86-64** and **aarch64** machine-code encoders emitting **ELF64**, **Mach-O64**, and **PE/COFF64** object files with default-on **DWARF v5**, **Win64/WinARM64 SEH**, and **Mach-O compact unwind**.
+- **Native multi-target & cross-platform:** Direct table-driven **x86-64** and **aarch64** machine-code encoders feeding **LLVM MC** to emit **ELF64**, **Mach-O64**, and **PE/COFF64** object files with default-on **DWARF v5**, **Win64/WinARM64 SEH**, and **Mach-O compact unwind**.
 - **Massively table-driven:** Instruction encodings, register/subregister hierarchies, ABI contracts, pseudo-ops, and diagnostics live in literal TOML/CSV data files compiled into `constexpr` C++23 tables.
-- **Zero runtime & build dependencies:** Built in C++23 (`-fno-exceptions -fno-rtti`) with a plain GNU `Makefile` and Python 3.12 stdlib codegen.
+- **Zero runtime dependencies:** Built in C++23 (`-fno-exceptions -fno-rtti`) with a plain GNU `Makefile`, LLVM MC for `.o` output, and Python 3.12 stdlib codegen. Tested in CI on Linux, macOS, and Windows.
 
 ---
 
@@ -85,6 +85,7 @@ Every instruction is still yours — yet `asmwise` verifies stack alignment, cal
 ### Requirements
 - C++23 compiler: **Clang 18+** or **GCC 13+**
 - **GNU Make**
+- **LLVM 18+ dev libraries** (`llvm-config`, MC object writer for ELF64/Mach-O64/PE-COFF64)
 - **Python 3.12+** (stdlib only — `tomllib`, `csv`)
 - *(Optional, for differential encoder & e2e tests)* `llvm-mc`, `nasm`, `aarch64-linux-gnu-as`, `readelf`, `llvm-objdump`
 

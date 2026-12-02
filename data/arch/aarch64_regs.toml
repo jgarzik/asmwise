@@ -1,0 +1,15 @@
+# AArch64 architectural register & flag definitions
+arch = "aarch64"
+storage_units = 256  # 32 GPRs (x0..x30 + sp) * 2 units (lo32/hi32) = 64 units + 32 SIMD/FP (64..95)
+gpr_count = 31   # x0..x30 (x29=fp, x30=lr), plus sp(31) and xzr(31)
+vec_count = 32   # v0..v31 / q0..q31 / d0..d31 / s0..s31 (DWARF 64..95)
+vec_unit_base = 64
+vec_dwarf_base = 64
+
+[flags]
+bits = [
+    { name = "N", bit = 0 },
+    { name = "Z", bit = 1 },
+    { name = "C", bit = 2 },
+    { name = "V", bit = 3 },
+]
