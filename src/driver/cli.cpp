@@ -8,8 +8,14 @@
 #include "frontend/lexer.hpp"
 #include "frontend/loader.hpp"
 #include "frontend/parser.hpp"
+#include "mir/cfg.hpp"
 #include "mir/layout.hpp"
 #include "mir/lower.hpp"
+#include "mir/pass_manager.hpp"
+#include "mir/verify_flags.hpp"
+#include "mir/verify_liveness.hpp"
+#include "mir/verify_results.hpp"
+#include "mir/verify_stack.hpp"
 #include "obj/llvm_writer.hpp"
 #include "sema/comptime.hpp"
 #include "sema/resolver.hpp"
@@ -290,6 +296,21 @@ int run_cli(int argc, char** argv) {
     auto run_backend = [&]<arch::TargetArch Arch>() -> int {
         auto mir_mod = mir::lower_hir_to_mir<Arch>(ast, hir, diag);
         if (!mir_mod.has_value() || diag.has_errors()) {
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
+            return 1;
+        }
+
+        mir::CfgBuildPass<Arch> cfg_pass;
+        mir::StackVerifyPass<Arch> stack_pass;
+        mir::LivenessVerifyPass<Arch> live_pass;
+        mir::FlagVerifyPass<Arch> flag_pass;
+        mir::ResultVerifyPass<Arch> res_pass;
+        mir::run_pipeline<Arch>(*mir_mod, diag, cfg_pass, stack_pass, live_pass, flag_pass, res_pass);
+
+        if (opts.dump_cfg) {
+            std::printf("%s", mir::dump_cfg(*mir_mod).c_str());
+        }
+        if (diag.has_errors()) {
             std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
             return 1;
         }

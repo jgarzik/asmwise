@@ -118,6 +118,7 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
         if (r.offset < base_offset || r.offset >= base_offset + bytes.size()) continue;
         uint32_t local_off = static_cast<uint32_t>(r.offset - base_offset);
         llvm::MCSymbol* sym = ctx.getOrCreateSymbol(mangle_symbol(obj, r.symbol));
+        streamer.getAssembler().registerSymbol(*sym);
         const llvm::MCExpr* expr = llvm::MCSymbolRefExpr::create(sym, ctx);
         int64_t add = r.addend;
         // LLVM's FK_PCRel_4 on ELF/Mach-O/COFF already adds PC-relative offset from fixup start
