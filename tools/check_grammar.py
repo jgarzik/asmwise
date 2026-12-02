@@ -467,10 +467,31 @@ def main() -> int:
         return 1
 
     lex_data = tomllib.loads(lex_path.read_text(encoding="utf-8"))
-    for kw in lex_data["keyword"]:
-        rname = f"KW_{kw['text']}"
+    peg_text = peg_path.read_text(encoding="utf-8")
+    lex_kws = {kw["text"] for kw in lex_data["keyword"]}
+    for kw in sorted(lex_kws):
+        rname = f"KW_{kw}"
         if rname not in rules:
-            print(f"[GRAMMAR FAIL] Keyword '{kw['text']}' in lexical.toml missing rule '{rname}' in grammar.peg",
+            print(f"[GRAMMAR FAIL] Keyword '{kw}' in lexical.toml missing rule '{rname}' in grammar.peg",
+                  file=sys.stderr)
+            return 1
+
+    kw_match = re.search(r"Keyword\s*<-\s*\((.*?)\)\s*!IdentCont", peg_text, re.S)
+    if not kw_match:
+        print("[GRAMMAR FAIL] Could not locate `Keyword <- (...) !IdentCont` rule in grammar.peg",
+              file=sys.stderr)
+        return 1
+    peg_kws = set(re.findall(r"'([a-z0-9_]+)'", kw_match.group(1)))
+    if peg_kws != lex_kws:
+        print(f"[GRAMMAR FAIL] Keyword set mismatch between lexical.toml and grammar.peg: "
+              f"missing={sorted(lex_kws - peg_kws)}, extra={sorted(peg_kws - lex_kws)}",
+              file=sys.stderr)
+        return 1
+
+    # Also verify every binary operator spelling in spec/lexical.toml is present in grammar.peg
+    for op in lex_data["operator"]:
+        if op.get("prec", 0) > 0 and f"'{op['text']}'" not in peg_text:
+            print(f"[GRAMMAR FAIL] Binary operator '{op['text']}' in lexical.toml missing from grammar.peg",
                   file=sys.stderr)
             return 1
 
