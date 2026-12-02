@@ -139,6 +139,27 @@ void init_sections_compat(StreamerT& streamer, const llvm::MCSubtargetInfo& sti)
     }
 }
 
+template <typename StreamerT>
+void emit_code_alignment_compat(StreamerT& streamer, llvm::Align align,
+                                const llvm::MCSubtargetInfo& sti) {
+    if constexpr (requires { streamer.emitCodeAlignment(align, sti); }) {
+        streamer.emitCodeAlignment(align, sti);
+    } else {
+        streamer.emitCodeAlignment(align, &sti);
+    }
+}
+
+template <typename FragT>
+uint32_t frag_current_size(const FragT* f) {
+    if constexpr (requires { f->getFixedSize(); }) {
+        return static_cast<uint32_t>(f->getFixedSize());
+    } else if constexpr (requires { f->getSize(); }) {
+        return static_cast<uint32_t>(f->getSize());
+    } else {
+        return static_cast<uint32_t>(f->getContents().size());
+    }
+}
+
 template <typename CtxT = llvm::MCContext>
 std::unique_ptr<CtxT> make_mc_context(const llvm::Triple& triple, const llvm::MCAsmInfo* mai,
                                       const llvm::MCRegisterInfo* mri,
@@ -158,9 +179,23 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
                              bool is_pcrel = false) {
     if constexpr (requires {
                       streamer.ensureHeadroom(len);
-                      streamer.addFixup(expr, fk, is_pcrel);
+                      streamer.getCurrentFragment()->appendFixups(
+                          llvm::ArrayRef<FixupT>{});
+                      FixupT::create(0u, expr, fk, is_pcrel);
                       streamer.appendContents(llvm::ArrayRef<char>{});
                   }) {
+        streamer.ensureHeadroom(len);
+        auto* f = streamer.getCurrentFragment();
+        uint32_t frag_off = frag_current_size(f);
+        streamer.appendContents(
+            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
+        FixupT fixup = FixupT::create(frag_off, expr, fk, is_pcrel);
+        f->appendFixups(llvm::ArrayRef<FixupT>(fixup));
+    } else if constexpr (requires {
+                             streamer.ensureHeadroom(len);
+                             streamer.addFixup(expr, fk, is_pcrel);
+                             streamer.appendContents(llvm::ArrayRef<char>{});
+                         }) {
         streamer.ensureHeadroom(len);
         streamer.addFixup(expr, fk, is_pcrel);
         streamer.appendContents(
@@ -173,16 +208,8 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
                          }) {
         streamer.ensureHeadroom(len);
         auto* f = streamer.getCurrentFragment();
-        f->addFixup(FixupT::create(static_cast<uint32_t>(f->getSize()), expr, fk, is_pcrel));
-        streamer.appendContents(
-            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
-    } else if constexpr (requires {
-                             streamer.ensureHeadroom(len);
-                             streamer.addFixup(expr, fk);
-                             streamer.appendContents(llvm::ArrayRef<char>{});
-                         }) {
-        streamer.ensureHeadroom(len);
-        streamer.addFixup(expr, fk);
+        uint32_t frag_off = frag_current_size(f);
+        f->addFixup(FixupT::create(frag_off, expr, fk, is_pcrel));
         streamer.appendContents(
             llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
     } else if constexpr (requires {
@@ -201,7 +228,8 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
                          }) {
         auto* df = streamer.getOrCreateDataFragment();
         uint32_t frag_off = static_cast<uint32_t>(df->getContents().size());
-        streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
+        streamer.MCObjectStreamer::emitBytes(
+            llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
         df->addFixup(FixupT::create(frag_off, expr, fk, is_pcrel));
     } else if constexpr (requires {
                              streamer.getOrCreateDataFragment()->getContents().append(
@@ -216,11 +244,22 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
         df->getContents().append(reinterpret_cast<const char*>(insn_bytes),
                                  reinterpret_cast<const char*>(insn_bytes + len));
         df->getFixups().push_back(FixupT::create(frag_off, expr, fk));
+    } else if constexpr (requires {
+                             streamer.ensureHeadroom(len);
+                             streamer.addFixup(expr, fk);
+                             streamer.appendContents(llvm::ArrayRef<char>{});
+                         }) {
+        (void)is_pcrel;
+        streamer.ensureHeadroom(len);
+        streamer.addFixup(expr, fk);
+        streamer.appendContents(
+            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
     } else {
         (void)expr;
         (void)fk;
         (void)is_pcrel;
-        streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
+        streamer.MCObjectStreamer::emitBytes(
+            llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
     }
 }
 
@@ -649,7 +688,7 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     }
 
     for (const auto& fn : obj.functions) {
-        streamer->emitCodeAlignment(llvm::Align(16), sti.get());
+        emit_code_alignment_compat(*streamer, llvm::Align(16), *sti);
         llvm::MCSymbol* fsym = ctx.getOrCreateSymbol(mangle_symbol(obj, fn.name));
         if (fn.is_global) {
             streamer->emitSymbolAttribute(fsym, llvm::MCSA_Global);
