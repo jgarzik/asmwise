@@ -14,7 +14,9 @@
 #include <llvm/MC/MCContext.h>
 #include <llvm/MC/MCExpr.h>
 #include <llvm/MC/MCFixup.h>
+#if __has_include(<llvm/MC/MCFragment.h>)
 #include <llvm/MC/MCFragment.h>
+#endif
 #include <llvm/MC/MCInstrInfo.h>
 #include <llvm/MC/MCObjectFileInfo.h>
 #include <llvm/MC/MCObjectStreamer.h>
@@ -163,7 +165,7 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
             llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
     } else if constexpr (requires { streamer.getOrCreateDataFragment(); }) {
         (void)is_pcrel;
-        llvm::MCDataFragment* df = streamer.getOrCreateDataFragment();
+        auto* df = streamer.getOrCreateDataFragment();
         uint32_t frag_off = static_cast<uint32_t>(df->getContents().size());
         df->getContents().append(reinterpret_cast<const char*>(insn_bytes),
                                  reinterpret_cast<const char*>(insn_bytes + len));
