@@ -1,0 +1,125 @@
+# asmwise — hand-crafted GNU Makefile (C++23, zero third-party deps)
+CXX      ?= clang++
+PYTHON   ?= python3
+BUILD    ?= debug
+SANITIZE ?= 0
+
+BUILD_DIR := build/$(notdir $(CXX))-$(BUILD)$(if $(filter 1,$(SANITIZE)),-san,)
+GEN_DIR   := build/gen
+OBJ_DIR   := $(BUILD_DIR)/obj
+BIN_DIR   := $(BUILD_DIR)/bin
+
+CXXFLAGS_COMMON := -std=c++23 -fno-exceptions -fno-rtti \
+                   -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-sign-conversion \
+                   -Isrc -I$(GEN_DIR) -I.
+
+ifeq ($(BUILD),release)
+    CXXFLAGS_MODE := -O3 -DNDEBUG
+else
+    CXXFLAGS_MODE := -O0 -g3
+endif
+
+ifeq ($(SANITIZE),1)
+    SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
+else
+    SAN_FLAGS :=
+endif
+
+CXXFLAGS := $(CXXFLAGS_COMMON) $(CXXFLAGS_MODE) $(SAN_FLAGS)
+LDFLAGS  := $(SAN_FLAGS)
+DEPFLAGS  = -MMD -MP -MF $(@:.o=.d)
+
+# Generated C++23 table headers (populated in M0.2)
+GEN_STAMP := $(GEN_DIR)/.codegen.stamp
+DATA_FILES := $(wildcard data/*.toml data/*/*.toml data/*/*.csv)
+CODEGEN_SCRIPTS := $(wildcard tools/codegen.py tools/gen_*.py)
+
+# Library & driver sources (auto-discovered as milestones land)
+LIB_SRCS := $(filter-out src/driver/main.cpp,$(wildcard src/*/*.cpp src/*/*/*.cpp))
+LIB_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(LIB_SRCS))
+
+DRIVER_SRC := $(wildcard src/driver/main.cpp)
+DRIVER_OBJ := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(DRIVER_SRC))
+
+UNIT_SRCS := $(wildcard tests/unit/*.cpp)
+UNIT_OBJS := $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.o,$(UNIT_SRCS))
+
+UNIT_BIN := $(BIN_DIR)/asmwise-unit
+CLI_BIN  := $(BIN_DIR)/asmwise
+
+ALL_DEPS := $(LIB_OBJS:.o=.d) $(DRIVER_OBJ:.o=.d) $(UNIT_OBJS:.o=.d)
+
+.PHONY: all clean codegen test test-unit test-diag test-diff test-e2e test-coverage heavy-gate
+
+all: codegen $(UNIT_BIN) $(if $(DRIVER_SRC),$(CLI_BIN),)
+
+codegen: $(GEN_STAMP)
+
+$(GEN_STAMP): $(DATA_FILES) $(CODEGEN_SCRIPTS)
+	@mkdir -p $(GEN_DIR)
+	@if [ -f tools/codegen.py ]; then \
+		$(PYTHON) tools/codegen.py --data data --out $(GEN_DIR); \
+	fi
+	@touch $@
+
+$(OBJ_DIR)/src/%.o: src/%.cpp $(GEN_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/tests/%.o: tests/%.cpp $(GEN_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(UNIT_BIN): $(LIB_OBJS) $(UNIT_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LDFLAGS) $^ -o $@
+
+$(CLI_BIN): $(LIB_OBJS) $(DRIVER_OBJ)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LDFLAGS) $^ -o $@
+	@mkdir -p build
+	@ln -sf $(patsubst build/%,%,$@) build/asmwise
+
+test-unit: $(UNIT_BIN)
+	$(UNIT_BIN)
+
+test-diag: $(if $(DRIVER_SRC),$(CLI_BIN),)
+	@if [ -f tools/run_diag_tests.py ] && [ -x "$(CLI_BIN)" ]; then \
+		$(PYTHON) tools/run_diag_tests.py --bin $(CLI_BIN) --dir tests/diagnostics; \
+	else \
+		echo "[SKIP] test-diag (driver or suite not yet populated)"; \
+	fi
+
+test-diff: $(if $(DRIVER_SRC),$(CLI_BIN),)
+	@if [ -f tools/diff_encode_test.py ] && [ -x "$(CLI_BIN)" ]; then \
+		$(PYTHON) tools/diff_encode_test.py --bin $(CLI_BIN); \
+	else \
+		echo "[SKIP] test-diff (driver or differential oracle not yet populated)"; \
+	fi
+
+test-e2e: $(if $(DRIVER_SRC),$(CLI_BIN),)
+	@if [ -f tools/run_e2e_tests.py ] && [ -x "$(CLI_BIN)" ]; then \
+		$(PYTHON) tools/run_e2e_tests.py --bin $(CLI_BIN) --dir tests/e2e; \
+	else \
+		echo "[SKIP] test-e2e (driver or e2e suite not yet populated)"; \
+	fi
+
+test-coverage:
+	@if [ -f tools/check_test_coverage.py ]; then \
+		$(PYTHON) tools/check_test_coverage.py; \
+	else \
+		echo "[SKIP] test-coverage (feature matrix not yet populated)"; \
+	fi
+
+test: test-unit test-diag test-diff test-e2e test-coverage
+
+heavy-gate:
+	$(MAKE) CXX=clang++ BUILD=debug SANITIZE=1 test
+	$(MAKE) CXX=clang++ BUILD=release SANITIZE=0 test
+	$(MAKE) CXX=g++ BUILD=debug SANITIZE=1 test
+	$(MAKE) CXX=g++ BUILD=release SANITIZE=0 test
+
+clean:
+	rm -rf build
+
+-include $(ALL_DEPS)
