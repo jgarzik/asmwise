@@ -482,3 +482,59 @@ AW_TEST(regressions, sema_escapes_align_bitstruct_comptime_for_and_arm_save) {
         AW_CHECK(has_code(r.diag, "E0010"));
     }
 }
+
+AW_TEST(regressions, spec_rule_conformance_coverage) {
+    // aw.lex.literals + aw.lex.keywords_ops: binary literal + generated keyword lookup
+    AW_CHECK(fe::lookup_keyword("bitstruct") == fe::TokenKind::KwBitstruct);
+    AW_CHECK(fe::lookup_keyword("not_a_kw") == fe::TokenKind::Ident);
+    {
+        auto r = compile_src<arch::X86_64>("const MASK: u64 = 0b1010_0101\nstatic_assert MASK == 165\n");
+        AW_CHECK(r.ok);
+    }
+
+    // aw.comptime.div_zero -> E0112
+    {
+        auto r = compile_src<arch::X86_64>("const BAD: u64 = 10 / 0\n");
+        AW_CHECK(has_code(r.diag, "E0112"));
+    }
+
+    // aw.stack.exit_depth -> E0404
+    {
+        auto r = compile_src<arch::X86_64>(R"(
+            pub fn bad_exit_depth() -> i64 @ rax abi(sysv64) {
+                sub rsp, 16
+                xor eax, eax
+                ret
+            }
+        )");
+        AW_CHECK(r.ok);
+        mir::CfgBuildPass<arch::X86_64> cfg;
+        mir::StackVerifyPass<arch::X86_64> sv;
+        cfg.run(r.mod, r.diag);
+        sv.run(r.mod, r.diag);
+        AW_CHECK(has_code(r.diag, "E0404"));
+    }
+
+    // aw.enc.range_bounds -> E0701 (x86-64 disp > int32_t and AArch64 negative uimm12 offset)
+    {
+        DiagEngine d1;
+        mir::MemOp<arch::X86_64> big_disp;
+        big_disp.base = gen::x86_64::Reg::RDI;
+        big_disp.disp = 0x100000000LL;
+        mir::MirInst<arch::X86_64> mi1;
+        mi1.mnemonic = "mov";
+        mi1.ops = {mir::PhysRegOp<arch::X86_64>{gen::x86_64::Reg::RAX}, big_disp};
+        AW_CHECK(!arch::x86_64::encode_inst(mi1, d1).has_value());
+        AW_CHECK(has_code(d1, "E0701"));
+
+        DiagEngine d2;
+        mir::MemOp<arch::AArch64> bad_off;
+        bad_off.base = gen::aarch64::Reg::X1;
+        bad_off.disp = -8;
+        mir::MirInst<arch::AArch64> mi2;
+        mi2.mnemonic = "ldr";
+        mi2.ops = {mir::PhysRegOp<arch::AArch64>{gen::aarch64::Reg::X0}, bad_off};
+        AW_CHECK(!arch::aarch64::encode_inst(mi2, d2).has_value());
+        AW_CHECK(has_code(d2, "E0701"));
+    }
+}
