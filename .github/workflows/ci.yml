@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        compiler: [clang++, g++]
+        build: [debug, release]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-dev llvm clang g++ make python3 binutils-aarch64-linux-gnu
+      - name: Build and test (${{ matrix.compiler }} / ${{ matrix.build }})
+        run: |
+          SAN=$([ "${{ matrix.build }}" = "debug" ] && echo 1 || echo 0)
+          make CXX=${{ matrix.compiler }} BUILD=${{ matrix.build }} SANITIZE=$SAN test
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM
+        run: brew install llvm
+      - name: Build and test (Apple Silicon / Clang + LLVM)
+        run: |
+          LLVM_PREFIX=$(brew --prefix llvm)
+          export PATH="$LLVM_PREFIX/bin:$PATH"
+          make CXX=clang++ LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" BUILD=debug SANITIZE=1 test
+          make CXX=clang++ LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" BUILD=release SANITIZE=0 test
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-llvm
+            mingw-w64-clang-x86_64-python
+            make
+      - name: Build and test (Windows CLANG64 + LLVM)
+        run: |
+          make CXX=clang++ LLVM_CONFIG=llvm-config BUILD=debug SANITIZE=0 test
+          make CXX=clang++ LLVM_CONFIG=llvm-config BUILD=release SANITIZE=0 test

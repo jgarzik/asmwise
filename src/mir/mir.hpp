@@ -121,6 +121,7 @@ struct CfiOp {
     uint16_t dwarf_reg = 0;
     uint16_t seh_reg = 0;
     int32_t offset = 0;
+    bool end_prolog = false;
 };
 
 // Semantic metadata attached to call / ownership / lock / refinement instructions

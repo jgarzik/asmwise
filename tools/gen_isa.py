@@ -9,7 +9,7 @@ X86_FLAG_BITS = {"CF": 0, "PF": 1, "AF": 2, "ZF": 3, "SF": 4, "OF": 5}
 ARM_FLAG_BITS = {"N": 0, "Z": 1, "C": 2, "V": 3}
 
 X86_OP_CLASSES = [
-    "None", "r64", "r32", "r16", "r8", "rm64", "rm32", "rm16", "rm8",
+    "None", "rax", "r64", "r32", "r16", "r8", "rm64", "rm32", "rm16", "rm8",
     "xmm", "xmm_m64", "xmm_m32", "xmm_m128", "mem",
     "imm8", "imm8s", "imm16", "imm32", "imm32s", "imm64",
     "rel8", "rel32", "cl",

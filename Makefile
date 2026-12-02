@@ -1,17 +1,27 @@
 # asmwise — hand-crafted GNU Makefile (C++23, zero third-party deps)
-CXX      ?= clang++
-PYTHON   ?= python3
-BUILD    ?= debug
-SANITIZE ?= 0
+CXX         ?= clang++
+PYTHON      ?= python3
+LLVM_CONFIG ?= llvm-config
+BUILD       ?= debug
+SANITIZE    ?= 0
 
 BUILD_DIR := build/$(notdir $(CXX))-$(BUILD)$(if $(filter 1,$(SANITIZE)),-san,)
 GEN_DIR   := build/gen
 OBJ_DIR   := $(BUILD_DIR)/obj
 BIN_DIR   := $(BUILD_DIR)/bin
 
+LLVM_INC     := $(shell $(LLVM_CONFIG) --includedir 2>/dev/null)
+LLVM_LIBDIR  := $(shell $(LLVM_CONFIG) --libdir 2>/dev/null)
+LLVM_LIBS    := $(shell $(LLVM_CONFIG) --libs --link-shared 2>/dev/null || $(LLVM_CONFIG) --libs mc x86 aarch64 support targetparser binaryformat object --system-libs 2>/dev/null)
+COMMA := ,
+UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
+RPATH_FLAG := $(if $(filter Linux Darwin,$(UNAME_S)),-Wl$(COMMA)-rpath$(COMMA)$(LLVM_LIBDIR),)
+LLVM_CXXFLAGS := $(if $(LLVM_INC),-isystem $(LLVM_INC) -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS,)
+LLVM_LDFLAGS  := $(if $(LLVM_LIBDIR),-L$(LLVM_LIBDIR) $(RPATH_FLAG),) $(LLVM_LIBS)
+
 CXXFLAGS_COMMON := -std=c++23 -fno-exceptions -fno-rtti \
                    -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-sign-conversion \
-                   -Isrc -I$(GEN_DIR) -I.
+                   -Isrc -I$(GEN_DIR) -I. $(LLVM_CXXFLAGS)
 
 ifeq ($(filter clang%,$(notdir $(CXX))),)
     # GCC 13 emits false-positive -Wmaybe-uninitialized inside libstdc++ std::variant<std::string> at -O3
@@ -31,7 +41,7 @@ else
 endif
 
 CXXFLAGS := $(CXXFLAGS_COMMON) $(CXXFLAGS_MODE) $(SAN_FLAGS)
-LDFLAGS  := $(SAN_FLAGS)
+LDFLAGS  := $(SAN_FLAGS) $(LLVM_LDFLAGS)
 DEPFLAGS  = -MMD -MP -MF $(@:.o=.d)
 
 # Generated C++23 table headers (populated in M0.2)
@@ -77,11 +87,11 @@ $(OBJ_DIR)/tests/%.o: tests/%.cpp $(GEN_STAMP)
 
 $(UNIT_BIN): $(LIB_OBJS) $(UNIT_OBJS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+	$(CXX) $^ $(LDFLAGS) -o $@
 
 $(CLI_BIN): $(LIB_OBJS) $(DRIVER_OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+	$(CXX) $^ $(LDFLAGS) -o $@
 	@mkdir -p build
 	@ln -sf $(patsubst build/%,%,$@) build/asmwise
 
@@ -118,11 +128,13 @@ test-coverage:
 
 test: test-unit test-diag test-diff test-e2e test-coverage
 
+JOBS := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+
 heavy-gate:
-	$(MAKE) CXX=clang++ BUILD=debug SANITIZE=1 test
-	$(MAKE) CXX=clang++ BUILD=release SANITIZE=0 test
-	$(MAKE) CXX=g++ BUILD=debug SANITIZE=1 test
-	$(MAKE) CXX=g++ BUILD=release SANITIZE=0 test
+	$(MAKE) -j$(JOBS) CXX=clang++ BUILD=debug SANITIZE=1 test
+	$(MAKE) -j$(JOBS) CXX=clang++ BUILD=release SANITIZE=0 test
+	$(MAKE) -j$(JOBS) CXX=g++ BUILD=debug SANITIZE=1 test
+	$(MAKE) -j$(JOBS) CXX=g++ BUILD=release SANITIZE=0 test
 
 clean:
 	rm -rf build

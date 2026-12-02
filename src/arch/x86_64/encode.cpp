@@ -27,6 +27,8 @@ bool match_operand(OpClass cls, const mir::MirOperand<X86_64>& op,
         [&](const mir::PhysRegOp<X86_64>& pr) -> bool {
             const auto& info = X86_64::reg_info(pr.reg);
             switch (cls) {
+                case OpClass::rax:
+                    return pr.reg == Reg::RAX;
                 case OpClass::r64:
                 case OpClass::rm64:
                     return info.bank == RegBank::Gpr && info.bits == 64;
@@ -288,6 +290,11 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
         case EncKind::I:
             emit_opcodes();
             emit_imm(inst.ops[0], matched->imm_bits);
+            break;
+
+        case EncKind::AI:
+            emit_opcodes();
+            emit_imm(inst.ops[1], matched->imm_bits);
             break;
 
         case EncKind::D8: {
