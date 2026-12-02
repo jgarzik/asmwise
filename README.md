@@ -1,0 +1,145 @@
+# `asmwise`
+
+**A strongly typed, statically verified, zero-overhead native assembler for x86-64 and aarch64.**
+
+`asmwise` occupies the space between traditional assemblers (NASM, GAS) and systems languages (C, Rust, Zig). You retain complete, predictable authority over every physical register, stack slot, flag, and emitted machine instruction — while the assembler performs static verification across every control-flow path to eliminate stack corruption, register clobbers, field-width mismatches, unchecked error returns, resource leaks, and lock violations at assembly time.
+
+> **Status:** Architecture & design phase (see [DESIGN.md](DESIGN.md) and [notes.md](notes.md)).
+
+---
+
+## Why `asmwise`?
+
+- **Zero-cost abstractions:** Types, register bindings, flag handles, ownership obligations, and lock contracts vanish completely at assembly time.
+- **Predictable machine code:** Default mode emits the exact instructions you write — no hidden register spills, no surprise rewrites. Safe optimizations are strictly opt-in (`-O1` / `optimize`).
+- **Native multi-target & cross-platform:** Direct table-driven **x86-64** and **aarch64** machine-code encoders emitting **ELF64**, **Mach-O64**, and **PE/COFF64** object files with default-on **DWARF v5**, **Win64/WinARM64 SEH**, and **Mach-O compact unwind**.
+- **Massively table-driven:** Instruction encodings, register/subregister hierarchies, ABI contracts, pseudo-ops, and diagnostics live in literal TOML/CSV data files compiled into `constexpr` C++23 tables.
+- **Zero runtime & build dependencies:** Built in C++23 (`-fno-exceptions -fno-rtti`) with a plain GNU `Makefile` and Python 3.12 stdlib codegen.
+
+---
+
+## A Taste of `.aw`
+
+```asm
+struct Item layout(explicit) {
+    value: u64 @ 0
+    flags: u64 @ 8
+}
+
+static_assert sizeof(Item) == 16
+
+extern fn malloc(size: usize)
+    -> owned<void> @ rax
+    abi(sysv64)
+    fails(rax == 0)
+    must_check
+
+pub fn item_new(value: u64 @ rdi)
+    -> owned<Item> @ rax
+    abi(sysv64)
+    frame(auto)
+{
+    local saved_value: u64
+
+    mov [saved_value], value
+
+    call malloc(sizeof(Item)) else .error
+    reg item: owned<Item> = rax
+
+    mov rcx, [saved_value]
+    mov [item.value], rcx
+    mov [item.flags], 0
+
+    return
+.error:
+    zero rax
+    return
+}
+```
+
+Every instruction is still yours — yet `asmwise` verifies stack alignment, callee-saved preservation, register liveness across the `malloc` call, struct field widths, error-return checking, and ownership transfer on every exit path, while automatically emitting unwind & DWARF v5 debug info.
+
+---
+
+## Key Language Features
+
+- **Named, lexically scoped registers & subregisters** (`reg count: u64 = rax`, `count.u32`, `scope { ... }`) + optional no-spill symbolic allocation (`reg tmp = auto(caller_saved)`).
+- **Typed memory & aggregates:** `struct`, `union`, `enum`, `bitstruct`, explicit `@ offset` layouts, `static_assert`, field-width verification on `[obj.field]`, and typed static/dispatch-table initializers.
+- **First-class functions & ABIs:** `sysv64`, `win64`, `aapcs64`, `apple_arm64`, `win_arm64`, automatic stack frames (`frame(auto)`), and custom execution environments (`context` / `handler`).
+- **Static verification suite** (checked by default, with granular `unchecked(...)` / `raw_asm` escape hatches):
+  - Control-flow stack depth, alignment, callee-saved, and tail-call verification
+  - Register use-before-init, use-after-clobber, and subregister alias-collision detection
+  - Per-bit CPU flag def-use tracking (`RFLAGS` on x86-64, `NZCV` on aarch64)
+  - Mandatory error-return handling (`fails(...) must_check`, `call ... else`, `ignore_result`)
+  - Linear resource ownership (`owned<T>`, `consume<T>`)
+  - Tag & nullability refinement across `match` and conditional branches
+  - Concurrency contracts (`atomic<T>`, `guarded(mutex)` lock-set checking)
+- **Structured control flow & semantic pseudo-ops:** `if`/`else`/`while`/`loop`/`match`, typed `call f(a, b)` with safe parallel-move resolution, and table-driven pseudo-instructions (`zero`, `br.zero`, `save`/`restore`, `atomic.add`, etc.).
+- **Hygienic typed macros & `comptime`:** Typed AST macros with explicit `clobbers(...)` effects plus `comptime if`/`comptime for` reflection over `fields(T)`, `sizeof`, `offsetof`, and target metadata.
+- **Semantic module imports:** `import "defs.aw"` parsed once and deduplicated (no textual preprocessor).
+
+---
+
+## Building & Testing
+
+### Requirements
+- C++23 compiler: **Clang 18+** or **GCC 13+**
+- **GNU Make**
+- **Python 3.12+** (stdlib only — `tomllib`, `csv`)
+- *(Optional, for differential encoder & e2e tests)* `llvm-mc`, `nasm`, `aarch64-linux-gnu-as`, `readelf`, `llvm-objdump`
+
+### Commands
+
+```bash
+# Build (debug by default; pass BUILD=release or CXX=g++ as desired)
+make
+
+# Run the complete verification suite
+make test
+
+# Individual test suites
+make test-unit      # Zero-dep C++23 unit & IR/pass tests
+make test-diag      # Negative diagnostic tests (every static check & error code)
+make test-diff      # Byte-for-byte differential encoding oracle vs llvm-mc/nasm/aarch64-as
+make test-e2e       # End-to-end assemble -> link -> run & ELF/Mach-O/COFF structural checks
+make test-coverage  # Verifies aggregate tests exercise all language features & diagnostic codes
+```
+
+### Example CLI Usage
+
+```bash
+# Assemble x86-64 Linux ELF64 object (with DWARF v5 + .eh_frame by default)
+./build/asmwise --target x86_64-linux-elf -o foo.o foo.aw
+
+# Assemble aarch64 macOS Mach-O64 object (with compact unwind + DWARF v5)
+./build/asmwise --target aarch64-macos-macho -o foo.o foo.aw
+
+# Assemble x86-64 Windows PE/COFF64 object (with Win64 SEH .pdata/.xdata)
+./build/asmwise --target x86_64-windows-coff -o foo.obj foo.aw
+
+# Inspect lowered assembly or IR, or run static checks only
+./build/asmwise --check foo.aw
+./build/asmwise --emit-asm foo.aw
+./build/asmwise --dump-mir --dump-cfg foo.aw
+```
+
+---
+
+## Architecture Overview
+
+See [DESIGN.md](DESIGN.md) for the full architecture, repository layout, TOML/CSV table schemas, C++23 idioms, and implementation milestones (M0–M4).
+
+```text
+data/*.{toml,csv} ──(Python3 codegen)──► build/gen/*.hpp (constexpr C++23 tables)
+                                                    │
+.aw source ─► Lexer/Pratt Parser ─► AST ─► Comptime/Macros/Sema ─► HIR
+   ─► Arch Lowering ─► Mir<Arch> (CFG, RegAlloc, Verifiers, Opt-in -O1, Layout)
+   ─► Table-Driven Encoder ─► ObjectFile + DWARF v5 / SEH / Compact Unwind
+   ─► ELF64 | Mach-O64 | PE/COFF64
+```
+
+---
+
+## License
+
+`asmwise` is free software licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.

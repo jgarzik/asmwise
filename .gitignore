@@ -1,0 +1,27 @@
+# Build outputs & generated tables
+build/
+*.o
+*.obj
+*.a
+*.so
+*.d
+*.out
+
+# Editor & OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Sanitizer / coverage outputs
+*.gcda
+*.gcno
+*.profraw
+*.profdata
