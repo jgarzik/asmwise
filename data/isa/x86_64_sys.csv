@@ -1,6 +1,6 @@
 mnemonic,op0,op1,op2,prefix,rex_w,opcode,modrm_ext,imm_bits,enc_kind,rw,imp_r,imp_w,imp_clob,f_r,f_w,f_u,stack_delta,flow,mem_order,lint
 nop,,,,,0,90,,0,ZO,,,,,,,,0,fallthrough,none,
-syscall,,,,,0,0F 05,,0,ZO,,,rcx|r11,rcx|r11,,,,0,fallthrough,none,
+syscall,,,,,0,0F 05,,0,ZO,,,rax,rcx|r11,,,,0,fallthrough,none,
 int,imm8,,,,0,CD,,8,I,R,,,,,,,0,fallthrough,none,
 int3,,,,,0,CC,,0,ZO,,,,,,,,0,trap,none,
 ud2,,,,,0,0F 0B,,0,ZO,,,,,,,,0,trap,none,

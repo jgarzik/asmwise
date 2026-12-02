@@ -7,6 +7,7 @@
 #include "sema/macro_expand.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <format>
 
@@ -90,6 +91,12 @@ void Resolver::resolve_bitstruct(const fe::BitstructDecl& bd, SourceSpan span, H
     TypeId backing = ct.resolve_type_expr(bd.backing, hir.types);
     uint64_t bsize = hir.types.size_of(backing);
     uint64_t total_bits = bsize * 8;
+    if (total_bits == 0 || total_bits > 64) {
+        diag_.error(gen::diag_id(gen::DiagCode::E0206), span,
+                    std::format("bitstruct '{}' backing type must be 1..8 bytes (got {} bytes)",
+                                bd.name, bsize));
+        return;
+    }
 
     BitstructType bt;
     bt.name = std::string(bd.name);
@@ -102,14 +109,16 @@ void Resolver::resolve_bitstruct(const fe::BitstructDecl& bd, SourceSpan span, H
         auto w_res = ct.eval_int(f.width);
         auto o_res = ct.eval_int(f.bit_offset);
         if (!w_res.has_value() || !o_res.has_value()) continue;
-        uint32_t w = static_cast<uint32_t>(*w_res);
-        uint32_t off = static_cast<uint32_t>(*o_res);
-        if (w == 0 || off + w > total_bits) {
+        if (*w_res <= 0 || *o_res < 0 ||
+            *w_res > static_cast<int64_t>(total_bits) ||
+            *o_res > static_cast<int64_t>(total_bits) - *w_res) {
             diag_.error(gen::diag_id(gen::DiagCode::E0206), f.span,
                         std::format("bitfield '{}' ({} bits @ {}) exceeds {}-bit backing type",
-                                    f.name, w, off, total_bits));
+                                    f.name, *w_res, *o_res, total_bits));
             continue;
         }
+        uint32_t w = static_cast<uint32_t>(*w_res);
+        uint32_t off = static_cast<uint32_t>(*o_res);
         uint64_t raw_mask = (w == 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
         uint64_t shifted = raw_mask << off;
         if ((used_mask & shifted) != 0) {
@@ -194,7 +203,15 @@ void Resolver::resolve_struct(const fe::StructDecl& sd, SourceSpan span, HirModu
 
     if (sd.align_expr.is_valid()) {
         auto ae = ct.eval_int(sd.align_expr);
-        if (ae.has_value() && *ae > 0) max_align = std::max(max_align, static_cast<uint64_t>(*ae));
+        if (ae.has_value()) {
+            if (*ae <= 0 || !std::has_single_bit(static_cast<uint64_t>(*ae))) {
+                diag_.error(gen::diag_id(gen::DiagCode::E0202), span,
+                            std::format("struct '{}' align({}) must be a positive power of two",
+                                        sd.name, *ae));
+            } else {
+                max_align = std::max(max_align, static_cast<uint64_t>(*ae));
+            }
+        }
     }
     st.align = max_align;
     st.size = (sd.layout == fe::LayoutKind::Packed) ? max_end : align_up(max_end, max_align);
@@ -225,10 +242,46 @@ void Resolver::materialize_init(fe::ExprId init_expr, TypeId ty, uint64_t base_o
         }
     }
 
-    // String literal for byte array / ptr
+    // String literal for byte array / ptr (unescape \n, \r, \t, \0, \\, \", \', \xHH)
     if (auto* str = std::get_if<fe::StringLitExpr>(&node.kind)) {
-        for (std::size_t i = 0; i < str->text.size() && base_offset + i < out_static.data.size(); ++i) {
-            out_static.data[base_offset + i] = static_cast<uint8_t>(str->text[i]);
+        std::size_t dst = base_offset;
+        for (std::size_t i = 0; i < str->text.size() && dst < out_static.data.size(); ++i) {
+            char c = str->text[i];
+            if (c == '\\' && i + 1 < str->text.size()) {
+                char n = str->text[++i];
+                switch (n) {
+                    case 'n': c = '\n'; break;
+                    case 'r': c = '\r'; break;
+                    case 't': c = '\t'; break;
+                    case '0': c = '\0'; break;
+                    case '\\': c = '\\'; break;
+                    case '"': c = '"'; break;
+                    case '\'': c = '\''; break;
+                    case 'x': {
+                        auto hex_val = [](char ch) -> int {
+                            if (ch >= '0' && ch <= '9') return ch - '0';
+                            if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                            if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                            return -1;
+                        };
+                        if (i + 2 < str->text.size()) {
+                            int hi = hex_val(str->text[i + 1]);
+                            int lo = hex_val(str->text[i + 2]);
+                            if (hi >= 0 && lo >= 0) {
+                                c = static_cast<char>((hi << 4) | lo);
+                                i += 2;
+                            } else {
+                                c = n;
+                            }
+                        } else {
+                            c = n;
+                        }
+                        break;
+                    }
+                    default: c = n; break;
+                }
+            }
+            out_static.data[dst++] = static_cast<uint8_t>(c);
         }
         return;
     }

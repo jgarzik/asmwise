@@ -802,6 +802,42 @@ struct LowerState {
                 emit(std::move(j));
                 return true;
             }
+            if (is.mnemonic == "save") {
+                for (std::size_t i = 0; i < ops.size(); i += 2) {
+                    MirOperand<Arch> r0 = ops[i];
+                    MirOperand<Arch> r1 = (i + 1 < ops.size()) ? ops[i + 1]
+                                                               : MirOperand<Arch>{PhysRegOp<Arch>{Reg::XZR}};
+                    MemOp<Arch> pre;
+                    pre.base = Reg::SP;
+                    pre.disp = -16;
+                    pre.pre_index = true;
+                    MirInst<Arch> stp;
+                    stp.mnemonic = "stp";
+                    stp.ops = {r0, r1, pre};
+                    stp.span = span;
+                    emit(std::move(stp));
+                }
+                return true;
+            }
+            if (is.mnemonic == "restore") {
+                std::size_t pairs = (ops.size() + 1) / 2;
+                for (std::size_t p = pairs; p-- > 0;) {
+                    std::size_t i = p * 2;
+                    MirOperand<Arch> r0 = ops[i];
+                    MirOperand<Arch> r1 = (i + 1 < ops.size()) ? ops[i + 1]
+                                                               : MirOperand<Arch>{PhysRegOp<Arch>{Reg::XZR}};
+                    MemOp<Arch> post;
+                    post.base = Reg::SP;
+                    post.disp = 16;
+                    post.post_index = true;
+                    MirInst<Arch> ldp;
+                    ldp.mnemonic = "ldp";
+                    ldp.ops = {r0, r1, post};
+                    ldp.span = span;
+                    emit(std::move(ldp));
+                }
+                return true;
+            }
             if (is.mnemonic == "atomic.load" && ops.size() == 2) {
                 MirInst<Arch> a;
                 a.mnemonic = "ldar";
@@ -1012,6 +1048,7 @@ struct LowerState {
         CallMeta cm;
         cm.is_typed_call = cs.has_arg_list;
         cm.callee = std::string(cs.callee);
+        cm.callee_abi = call_abi;
         cm.ignore_result = cs.ignore_result;
         cm.clobber_mask = abi_caller_saved_mask(call_abi);
         cm.clobber_flags = 0xFF;

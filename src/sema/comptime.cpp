@@ -124,7 +124,8 @@ Result<int64_t> ComptimeEval::eval_int(fe::ExprId eid) const {
             auto sub = eval_int(e.operand);
             if (!sub.has_value()) return sub;
             switch (e.op) {
-                case fe::UnaryOp::Neg: return -*sub;
+                case fe::UnaryOp::Neg:
+                    return static_cast<int64_t>(uint64_t{0} - static_cast<uint64_t>(*sub));
                 case fe::UnaryOp::BitNot: return ~*sub;
                 case fe::UnaryOp::LogNot: return *sub == 0 ? 1 : 0;
                 case fe::UnaryOp::AddrOf:
@@ -140,9 +141,12 @@ Result<int64_t> ComptimeEval::eval_int(fe::ExprId eid) const {
             if (!r.has_value()) return r;
             int64_t a = *l, b = *r;
             switch (e.op) {
-                case fe::BinaryOp::Add: return a + b;
-                case fe::BinaryOp::Sub: return a - b;
-                case fe::BinaryOp::Mul: return a * b;
+                case fe::BinaryOp::Add:
+                    return static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
+                case fe::BinaryOp::Sub:
+                    return static_cast<int64_t>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b));
+                case fe::BinaryOp::Mul:
+                    return static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
                 case fe::BinaryOp::Div:
                     if (b == 0 || (a == INT64_MIN && b == -1)) {
                         return unexpected(diag_.error(gen::diag_id(gen::DiagCode::E0112), node.span,

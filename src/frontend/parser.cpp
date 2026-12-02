@@ -69,11 +69,13 @@ void Parser::sync_to_newline_or_rbrace() noexcept {
 void Parser::parse_file(std::vector<DeclId>& out_decls) {
     skip_newlines();
     while (!at_eof()) {
+        std::size_t before = pos_;
         DeclId d = parse_decl();
         if (d.is_valid()) {
             out_decls.push_back(d);
         } else {
             sync_to_newline_or_rbrace();
+            if (pos_ == before && !at_eof()) advance();
         }
         skip_newlines();
     }
@@ -981,10 +983,12 @@ OperandId Parser::parse_operand() {
         if (match_tok(TokenKind::Comma)) {
             match_tok(TokenKind::Hash);
             ExprId off = parse_expr();
-            addr = ast_.exprs.emplace(ExprNode{
-                SourceSpan::merge(ast_.exprs[addr].span, ast_.exprs[off].span),
-                BinaryExpr{BinaryOp::Add, addr, off},
-            });
+            if (addr.is_valid() && off.is_valid()) {
+                addr = ast_.exprs.emplace(ExprNode{
+                    SourceSpan::merge(ast_.exprs[addr].span, ast_.exprs[off].span),
+                    BinaryExpr{BinaryOp::Add, addr, off},
+                });
+            }
         }
         SourceSpan end = cur().span;
         expect(TokenKind::RBracket, "']'");
@@ -999,7 +1003,7 @@ OperandId Parser::parse_operand() {
             advance();  // '#'
             mop.post_index = true;
             mop.post_imm = parse_expr();
-            end = ast_.exprs[mop.post_imm].span;
+            if (mop.post_imm.is_valid()) end = ast_.exprs[mop.post_imm].span;
         }
         return ast_.operands.emplace(OperandNode{SourceSpan::merge(start, end), mop});
     }
@@ -1017,8 +1021,9 @@ OperandId Parser::parse_operand() {
         Token s = advance();
         match_tok(TokenKind::Hash);
         ExprId amt = parse_expr();
+        SourceSpan end = amt.is_valid() ? ast_.exprs[amt].span : s.span;
         return ast_.operands.emplace(OperandNode{
-            SourceSpan::merge(s.span, ast_.exprs[amt].span),
+            SourceSpan::merge(s.span, end),
             ShiftOp{s.text, amt},
         });
     }

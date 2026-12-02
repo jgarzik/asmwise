@@ -17,15 +17,27 @@ ModuleLoader::ModuleLoader(SourceManager& sm, AstContext& ast, DiagEngine& diag,
 std::optional<std::filesystem::path> ModuleLoader::find_import(
     std::string_view rel_path, const std::filesystem::path& from_dir) const {
     namespace fs = std::filesystem;
+    std::error_code ec;
     fs::path p(rel_path);
-    if (p.is_absolute() && fs::exists(p)) return fs::weakly_canonical(p);
+    if (p.is_absolute() && fs::exists(p, ec) && !ec) {
+        fs::path canon = fs::weakly_canonical(p, ec);
+        return ec ? p : canon;
+    }
 
+    ec.clear();
     fs::path local = from_dir / p;
-    if (fs::exists(local)) return fs::weakly_canonical(local);
+    if (fs::exists(local, ec) && !ec) {
+        fs::path canon = fs::weakly_canonical(local, ec);
+        return ec ? local : canon;
+    }
 
     for (const auto& inc : include_dirs_) {
+        ec.clear();
         fs::path cand = fs::path(inc) / p;
-        if (fs::exists(cand)) return fs::weakly_canonical(cand);
+        if (fs::exists(cand, ec) && !ec) {
+            fs::path canon = fs::weakly_canonical(cand, ec);
+            return ec ? cand : canon;
+        }
     }
     return std::nullopt;
 }

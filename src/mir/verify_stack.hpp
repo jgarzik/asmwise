@@ -31,8 +31,9 @@ private:
         bool conflict = false;
         bool dynamic = false;
         int32_t depth = 0;  // net SP delta from function entry (negative = pushed/allocated)
-        arch::UnitMask saved_callee{};     // callee-saved regs currently saved on stack
-        arch::UnitMask clobbered_callee{}; // callee-saved regs modified while NOT saved
+        arch::UnitMask saved_callee{};          // callee-saved regs currently saved on stack
+        arch::UnitMask modified_saved_callee{}; // callee-saved regs modified while saved (must be popped)
+        arch::UnitMask clobbered_callee{};      // callee-saved regs modified while NOT saved
 
         bool operator==(const StackState&) const noexcept = default;
     };
@@ -74,6 +75,7 @@ private:
                     if (auto* pr = std::get_if<PhysRegOp<Arch>>(&inst.ops[0])) {
                         arch::UnitMask um = Arch::reg_unit_mask(pr->reg);
                         st.saved_callee = st.saved_callee.difference(um);
+                        st.modified_saved_callee = st.modified_saved_callee.difference(um);
                         st.clobbered_callee = st.clobbered_callee.difference(um);
                     }
                 } else if (inst.mnemonic == "leave") {
@@ -81,35 +83,49 @@ private:
                     st.dynamic = false;
                     arch::UnitMask rbp_m = Arch::reg_unit_mask(gen::x86_64::Reg::RBP);
                     st.saved_callee = st.saved_callee.difference(rbp_m);
+                    st.modified_saved_callee = st.modified_saved_callee.difference(rbp_m);
                     st.clobbered_callee = st.clobbered_callee.difference(rbp_m);
                 }
             } else {
-                if (inst.mnemonic == "stp" && inst.ops.size() == 3) {
+                auto is_stack_mem = [](const MirOperand<Arch>& op) -> bool {
+                    if (auto* m = std::get_if<MemOp<Arch>>(&op)) {
+                        return m->base.has_value() &&
+                               (*m->base == gen::aarch64::Reg::SP ||
+                                *m->base == gen::aarch64::Reg::X29);
+                    }
+                    return false;
+                };
+                if (inst.mnemonic == "stp" && inst.ops.size() == 3 && is_stack_mem(inst.ops[2])) {
                     if (auto* p0 = std::get_if<PhysRegOp<Arch>>(&inst.ops[0])) {
                         st.saved_callee |= Arch::reg_unit_mask(p0->reg);
                     }
                     if (auto* p1 = std::get_if<PhysRegOp<Arch>>(&inst.ops[1])) {
                         st.saved_callee |= Arch::reg_unit_mask(p1->reg);
                     }
-                } else if (inst.mnemonic == "ldp" && inst.ops.size() == 3) {
+                } else if (inst.mnemonic == "ldp" && inst.ops.size() == 3 && is_stack_mem(inst.ops[2])) {
                     if (auto* p0 = std::get_if<PhysRegOp<Arch>>(&inst.ops[0])) {
                         arch::UnitMask m0 = Arch::reg_unit_mask(p0->reg);
                         st.saved_callee = st.saved_callee.difference(m0);
+                        st.modified_saved_callee = st.modified_saved_callee.difference(m0);
                         st.clobbered_callee = st.clobbered_callee.difference(m0);
                     }
                     if (auto* p1 = std::get_if<PhysRegOp<Arch>>(&inst.ops[1])) {
                         arch::UnitMask m1 = Arch::reg_unit_mask(p1->reg);
                         st.saved_callee = st.saved_callee.difference(m1);
+                        st.modified_saved_callee = st.modified_saved_callee.difference(m1);
                         st.clobbered_callee = st.clobbered_callee.difference(m1);
                     }
                 }
             }
 
-            // Record callee-saved modification if not saved!
+            // Record callee-saved modification: track both unsaved writes and writes to saved
+            // registers (which must still be restored via pop/ldp/leave before return!).
             if (inst.mnemonic != "pop" && inst.mnemonic != "ldp" && inst.mnemonic != "leave") {
                 arch::UnitMask written_cs = eff.writes & cs_mask;
                 arch::UnitMask unsaved = written_cs.difference(st.saved_callee);
+                arch::UnitMask mod_saved = written_cs & st.saved_callee;
                 if (unsaved.any()) st.clobbered_callee |= unsaved;
+                if (mod_saved.any()) st.modified_saved_callee |= mod_saved;
             }
 
             // Check call-site stack alignment (`E0402`) BEFORE applying delta
@@ -140,7 +156,8 @@ private:
                         std::format("non-zero stack depth ({} bytes) on return from '{}'",
                                     st.depth, fn.name));
                 }
-                if (!fn.is_handler && st.clobbered_callee.any()) {
+                if (!fn.is_handler &&
+                    (st.clobbered_callee.any() || st.modified_saved_callee.any())) {
                     diag.error(
                         gen::diag_id(gen::DiagCode::E0403), inst.span,
                         std::format("callee-saved register modified without restoration before return in '{}'",
@@ -163,6 +180,7 @@ private:
             StackState r = a;
             r.dynamic = a.dynamic || b.dynamic;
             r.clobbered_callee = a.clobbered_callee | b.clobbered_callee;
+            r.modified_saved_callee = a.modified_saved_callee | b.modified_saved_callee;
             r.saved_callee = a.saved_callee & b.saved_callee;
             if (!r.dynamic && a.depth != b.depth) {
                 r.conflict = true;

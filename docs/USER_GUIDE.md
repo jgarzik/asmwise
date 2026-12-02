@@ -301,7 +301,7 @@ pub fn item_new(val: u64 @ rdi)
 ### Function Attributes
 - `abi(<name>)`: calling convention (defaults to target triple's default ABI; incompatible ABI emits `E0400`)
 - `frame(auto | none | manual)`: `frame(auto)` computes aligned `local` offsets, reserves ABI shadow space, emits prologue/epilogue and exact CFI/SEH unwind ops on `return`. Declaring `local` without `frame(auto)` emits `E0406`.
-- `fails(<pred>)`: declares failure condition (e.g., `fails(rax == 0)`, `fails(rax <s 0)`)
+- `fails(<pred>)`: declares failure condition (`fails(rax == 0)`, `fails(rax <s 0)`, `fails(rax == -1)`, `fails(carry)`)
 - `must_check`: requires callers to check the failure condition (`E0504`)
 - `clobbers(...)`: declares extra clobbered registers/flags
 - `acquires(lock)` / `releases(lock)` / `requires_lock(lock)`: concurrency lock contracts
@@ -338,8 +338,8 @@ Explicit size prefixes (`byte`, `word`, `dword`, `qword`) remain available for u
 | `br.eq a, b, .lbl` | `cmp a, b` + `je .lbl` | `cmp a, b` + `b.eq .lbl` |
 | `br.ne a, b, .lbl` | `cmp a, b` + `jne .lbl` | `cmp a, b` + `b.ne .lbl` |
 | `add.checked a, b, .ovf` | `add a, b` + `jo .ovf` | `adds a, a, b` + `b.vs .ovf` |
-| `save r1, r2, ...` | `push r1; push r2; ...` | — |
-| `restore r1, r2, ...` | `...; pop r2; pop r1` (reverse order) | — |
+| `save r1, r2, ...` | `push r1; push r2; ...` | paired `stp r1, r2, [sp, #-16]!` (pads odd count with `xzr`) |
+| `restore r1, r2, ...` | `...; pop r2; pop r1` (reverse order) | reverse paired `ldp r1, r2, [sp], #16` |
 | `swap a, b` | `xchg a, b` | — |
 | `atomic.add [m], v` | `lock add [m], v` | `ldaddal v, xzr, [m]` |
 | `atomic.sub [m], v` | `lock sub [m], v` | — |
@@ -466,6 +466,7 @@ comptime for f in fields(PyObject) {
 Built-in compile-time reflection values:
 - `sizeof(T)`, `alignof(T)`, `offsetof(T, field)`, `fields(T)`
 - `is_x86_64`, `is_aarch64`, `is_linux`, `is_macos`, `is_windows`
+- Note: `comptime if` is supported both at module top-level (conditional declarations) and inside function bodies; `comptime for` is supported inside function bodies.
 
 ---
 

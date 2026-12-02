@@ -94,11 +94,17 @@ private:
                                            : "clobbered here";
             }
 
-            // A call establishes its ABI return register(s) as initialized!
+            // A call establishes its callee ABI return register(s) (int + fp) as initialized!
             if (inst.call_meta.has_value()) {
-                const auto& abi = gen::abi_desc(fn.abi);
+                const auto& abi = gen::abi_desc(inst.call_meta->callee_abi);
                 for (uint8_t i = 0; i < abi.int_ret_count; ++i) {
                     auto rr = static_cast<typename Arch::Reg>(abi.int_rets[i]);
+                    arch::UnitMask rm = Arch::reg_write_mask(rr);
+                    st.initialized |= rm;
+                    st.clobbered = st.clobbered.difference(rm);
+                }
+                for (uint8_t i = 0; i < abi.fp_ret_count; ++i) {
+                    auto rr = static_cast<typename Arch::Reg>(abi.fp_rets[i]);
                     arch::UnitMask rm = Arch::reg_write_mask(rr);
                     st.initialized |= rm;
                     st.clobbered = st.clobbered.difference(rm);

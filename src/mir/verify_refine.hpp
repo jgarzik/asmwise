@@ -12,7 +12,7 @@ namespace aw::mir {
 
 // Refinement-type verifier (nullability & tag-narrowing across branches / `match`).
 // Reports E0602 when a known-nullable or tag-restricted value is used without establishing
-// the required non-null / tag refinement on all reaching control-flow paths.
+// the required non-null / tag refinement via a test+branch (or cbz/cbnz) on all reaching paths.
 template <arch::TargetArch Arch>
 class RefinementVerifyPass {
 public:
@@ -29,7 +29,8 @@ public:
 private:
     struct RefineState {
         bool valid = false;
-        arch::UnitMask maybe_null{};  // regs that may be null (e.g., from `fails(rax == 0)` without branch)
+        arch::UnitMask maybe_null{};      // regs that may be null (from `fails(rax == 0)`)
+        arch::UnitMask pending_tested{};  // maybe_null regs tested by `test`/`cmp`, awaiting branch
         arch::UnitMask proven_non_null{};
         bool operator==(const RefineState&) const noexcept = default;
     };
@@ -63,12 +64,23 @@ private:
                     }
                 }
 
-                // Testing register against zero (`test r, r` / `cmp r, 0` / `cbz r`) refines it!
-                if ((inst.mnemonic == "test" || inst.mnemonic == "cmp" ||
-                     inst.mnemonic == "cbz" || inst.mnemonic == "cbnz") &&
+                // Combined compare-and-branch (`cbz` / `cbnz`) immediately refines the tested reg!
+                if ((inst.mnemonic == "cbz" || inst.mnemonic == "cbnz") &&
                     eff.reads.intersects(st.maybe_null)) {
                     st.proven_non_null |= (eff.reads & st.maybe_null);
                     st.maybe_null = st.maybe_null.difference(eff.reads);
+                    st.pending_tested = st.pending_tested.difference(eff.reads);
+                } else if ((inst.mnemonic == "test" || inst.mnemonic == "cmp") &&
+                           eff.reads.intersects(st.maybe_null)) {
+                    // Record pending test; refinement completes ONLY when a conditional branch
+                    // actually branches on the result!
+                    st.pending_tested = (eff.reads & st.maybe_null);
+                } else if (eff.flow == gen::FlowKind::BranchCond && st.pending_tested.any()) {
+                    st.proven_non_null |= st.pending_tested;
+                    st.maybe_null = st.maybe_null.difference(st.pending_tested);
+                    st.pending_tested = {};
+                } else if ((eff.flags_write | eff.flags_undef) != 0) {
+                    st.pending_tested = {};
                 }
 
                 // A call with `fails(rax == 0)` (even if NOT `must_check`) marks return reg maybe_null
@@ -77,12 +89,14 @@ private:
                     !inst.call_meta->must_check && !inst.call_meta->ignore_result) {
                     st.maybe_null |= ret_mask;
                     st.proven_non_null = st.proven_non_null.difference(ret_mask);
+                    st.pending_tested = st.pending_tested.difference(ret_mask);
                     return;
                 }
 
                 if (eff.writes.any()) {
                     st.maybe_null = st.maybe_null.difference(eff.writes);
                     st.proven_non_null = st.proven_non_null.difference(eff.writes);
+                    st.pending_tested = st.pending_tested.difference(eff.writes);
                 }
             }
         };
@@ -100,6 +114,7 @@ private:
             r.valid = true;
             r.maybe_null = a.maybe_null | b.maybe_null;
             r.proven_non_null = a.proven_non_null & b.proven_non_null;
+            r.pending_tested = a.pending_tested & b.pending_tested;
             return r;
         };
 

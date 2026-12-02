@@ -97,8 +97,14 @@ private:
                     }
                 }
 
-                // 4. Call returning `owned<T>`
+                // 4. Call returning `owned<T>`: if ret_reg ALREADY holds an unconsumed owned
+                // resource (e.g., back-to-back calls returning owned<T>), report leak E0600!
                 if (inst.marks_owned_def) {
+                    if (emit_diags && st.owned.intersects(ret_mask)) {
+                        diag.error(gen::diag_id(gen::DiagCode::E0600), inst.span,
+                                   std::format("owned resource overwritten without being consumed in '{}'",
+                                               fn.name));
+                    }
                     st.owned |= ret_mask;
                     st.consumed = st.consumed.difference(ret_mask);
                     st.def_span = inst.span;
@@ -130,13 +136,30 @@ private:
                 // 6. Overwriting an owned register without consuming it leaks it!
                 arch::UnitMask overwritten = (eff.writes | eff.clobbers) & st.owned;
                 if (overwritten.any()) {
-                    // Zeroing ret_reg on error path (`xor eax, eax` / `mov x0, xzr`) clears null-owned
-                    bool is_zero_ret =
-                        ((inst.mnemonic == "xor" && inst.ops.size() == 2) ||
-                         (inst.mnemonic == "mov" && inst.ops.size() == 2 &&
-                          std::holds_alternative<ImmOp>(inst.ops[1]) &&
-                          std::get<ImmOp>(inst.ops[1]).value == 0)) &&
-                        overwritten.contains_all(ret_mask);
+                    // Zeroing ret_reg on error path (`xor r, r` with identical regs, `mov r, 0`,
+                    // or AArch64 `mov x0, xzr`/`mov w0, wzr`) clears null-owned.
+                    bool is_self_xor =
+                        inst.mnemonic == "xor" && inst.ops.size() == 2 &&
+                        std::holds_alternative<PhysRegOp<Arch>>(inst.ops[0]) &&
+                        std::holds_alternative<PhysRegOp<Arch>>(inst.ops[1]) &&
+                        std::get<PhysRegOp<Arch>>(inst.ops[0]).reg ==
+                            std::get<PhysRegOp<Arch>>(inst.ops[1]).reg;
+                    bool is_mov_zero_imm =
+                        inst.mnemonic == "mov" && inst.ops.size() == 2 &&
+                        std::holds_alternative<ImmOp>(inst.ops[1]) &&
+                        std::get<ImmOp>(inst.ops[1]).symbol.empty() &&
+                        std::get<ImmOp>(inst.ops[1]).value == 0;
+                    bool is_arm_mov_zr = false;
+                    if constexpr (std::is_same_v<Arch, arch::AArch64>) {
+                        if (inst.mnemonic == "mov" && inst.ops.size() == 2) {
+                            if (auto* sr = std::get_if<PhysRegOp<Arch>>(&inst.ops[1])) {
+                                is_arm_mov_zr = (sr->reg == gen::aarch64::Reg::XZR ||
+                                                 sr->reg == gen::aarch64::Reg::WZR);
+                            }
+                        }
+                    }
+                    bool is_zero_ret = (is_self_xor || is_mov_zero_imm || is_arm_mov_zr) &&
+                                       overwritten.contains_all(ret_mask);
                     if (emit_diags && !is_zero_ret) {
                         diag.error(gen::diag_id(gen::DiagCode::E0600), inst.span,
                                    std::format("owned resource overwritten without being consumed in '{}'",

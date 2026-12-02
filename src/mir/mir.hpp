@@ -128,6 +128,7 @@ struct CfiOp {
 struct CallMeta {
     bool is_typed_call = false;
     std::string callee;
+    gen::AbiKind callee_abi = gen::AbiKind::sysv64;
     bool must_check = false;
     bool ignore_result = false;
     bool returns_owned = false;
