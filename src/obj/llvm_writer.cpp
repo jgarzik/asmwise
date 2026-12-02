@@ -130,6 +130,15 @@ void emit_cfi_sections_compat(StreamerT& streamer, bool eh, bool debug) {
     }
 }
 
+template <typename StreamerT>
+void init_sections_compat(StreamerT& streamer, const llvm::MCSubtargetInfo& sti) {
+    if constexpr (requires { streamer.initSections(sti); }) {
+        streamer.initSections(sti);
+    } else {
+        streamer.initSections(false, sti);
+    }
+}
+
 template <typename CtxT = llvm::MCContext>
 std::unique_ptr<CtxT> make_mc_context(const llvm::Triple& triple, const llvm::MCAsmInfo* mai,
                                       const llvm::MCRegisterInfo* mri,
@@ -591,7 +600,7 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
         target, triple, ctx, std::move(mab), std::move(mow), std::move(mce), *sti));
     auto* streamer = static_cast<llvm::MCObjectStreamer*>(streamer_base.get());
 
-    streamer->initSections(false, *sti);
+    init_sections_compat(*streamer, *sti);
 
     // Register DWARF v5 source files for .debug_line
     if (obj.emit_debug_unwind) {
