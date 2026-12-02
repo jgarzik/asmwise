@@ -15,8 +15,11 @@ LLVM_LIBDIR  := $(shell $(LLVM_CONFIG) --libdir 2>/dev/null)
 LLVM_LIBS    := $(shell $(LLVM_CONFIG) --libs --link-shared 2>/dev/null || $(LLVM_CONFIG) --libs mc x86 aarch64 support targetparser binaryformat object --system-libs 2>/dev/null)
 COMMA := ,
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
+IS_WINDOWS := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
+EXE_EXT    := $(if $(filter 1,$(IS_WINDOWS)),.exe,)
 RPATH_FLAG := $(if $(filter Linux Darwin,$(UNAME_S)),-Wl$(COMMA)-rpath$(COMMA)$(LLVM_LIBDIR),)
-LLVM_CXXFLAGS := $(if $(LLVM_INC),-isystem $(LLVM_INC) -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS,)
+# Use -idirafter (not -isystem) so MSYS2/Windows clang64/include never shadows libc++ <c++/v1/*> headers.
+LLVM_CXXFLAGS := $(if $(LLVM_INC),-idirafter $(LLVM_INC) -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS,)
 LLVM_LDFLAGS  := $(if $(LLVM_LIBDIR),-L$(LLVM_LIBDIR) $(RPATH_FLAG),) $(LLVM_LIBS)
 
 CXXFLAGS_COMMON := -std=c++23 -fno-exceptions -fno-rtti \
@@ -59,8 +62,8 @@ DRIVER_OBJ := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(DRIVER_SRC))
 UNIT_SRCS := $(wildcard tests/unit/*.cpp)
 UNIT_OBJS := $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.o,$(UNIT_SRCS))
 
-UNIT_BIN := $(BIN_DIR)/asmwise-unit
-CLI_BIN  := $(BIN_DIR)/asmwise
+UNIT_BIN := $(BIN_DIR)/asmwise-unit$(EXE_EXT)
+CLI_BIN  := $(BIN_DIR)/asmwise$(EXE_EXT)
 
 ALL_DEPS := $(LIB_OBJS:.o=.d) $(DRIVER_OBJ:.o=.d) $(UNIT_OBJS:.o=.d)
 
@@ -93,7 +96,11 @@ $(CLI_BIN): $(LIB_OBJS) $(DRIVER_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $^ $(LDFLAGS) -o $@
 	@mkdir -p build
-	@ln -sf $(patsubst build/%,%,$@) build/asmwise
+	@if [ "$(IS_WINDOWS)" = "1" ]; then \
+		cp -f $@ build/asmwise$(EXE_EXT); \
+	else \
+		ln -sf $(patsubst build/%,%,$@) build/asmwise; \
+	fi
 
 test-unit: $(UNIT_BIN)
 	$(UNIT_BIN)

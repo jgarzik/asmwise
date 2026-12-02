@@ -220,7 +220,7 @@ struct LowerState {
         }
 
         // Case 1: Typed field access `[obj.field]` or nested `[obj.base.field]`!
-        if (auto* fe_fld = std::get_if<fe::FieldExpr>(&ast.exprs[m.addr].kind)) {
+        if (std::holds_alternative<fe::FieldExpr>(ast.exprs[m.addr].kind)) {
             std::vector<std::string_view> chain;
             fe::ExprId cur_e = m.addr;
             while (auto* f = std::get_if<fe::FieldExpr>(&ast.exprs[cur_e].kind)) {
@@ -383,7 +383,7 @@ struct LowerState {
             p0.mnemonic = "push";
             p0.ops = {PhysRegOp<Arch>{Reg::RBP}};
             p0.span = span;
-            p0.cfi = CfiOp{CfiKind::DefCfaOffset, 0, 5, 16, false};
+            p0.cfi = CfiOp{CfiKind::DefCfaOffset, 6, 5, 16, false};
             emit(std::move(p0));
 
             MirInst<Arch> p1;

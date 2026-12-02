@@ -9,6 +9,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         compiler: [clang++, g++]
         build: [debug, release]
@@ -21,7 +22,7 @@ jobs:
       - name: Build and test (${{ matrix.compiler }} / ${{ matrix.build }})
         run: |
           SAN=$([ "${{ matrix.build }}" = "debug" ] && echo 1 || echo 0)
-          make CXX=${{ matrix.compiler }} BUILD=${{ matrix.build }} SANITIZE=$SAN test
+          make -j$(nproc) CXX=${{ matrix.compiler }} BUILD=${{ matrix.build }} SANITIZE=$SAN test
 
   macos:
     runs-on: macos-latest
@@ -33,8 +34,9 @@ jobs:
         run: |
           LLVM_PREFIX=$(brew --prefix llvm)
           export PATH="$LLVM_PREFIX/bin:$PATH"
-          make CXX=clang++ LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" BUILD=debug SANITIZE=1 test
-          make CXX=clang++ LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" BUILD=release SANITIZE=0 test
+          JOBS=$(sysctl -n hw.ncpu)
+          make -j"$JOBS" CXX=clang++ LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" BUILD=debug SANITIZE=1 test
+          make -j"$JOBS" CXX=clang++ LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" BUILD=release SANITIZE=0 test
 
   windows:
     runs-on: windows-latest
@@ -54,5 +56,5 @@ jobs:
             make
       - name: Build and test (Windows CLANG64 + LLVM)
         run: |
-          make CXX=clang++ LLVM_CONFIG=llvm-config BUILD=debug SANITIZE=0 test
-          make CXX=clang++ LLVM_CONFIG=llvm-config BUILD=release SANITIZE=0 test
+          make -j$(nproc) CXX=clang++ PYTHON=python3 LLVM_CONFIG=llvm-config BUILD=debug SANITIZE=0 test
+          make -j$(nproc) CXX=clang++ PYTHON=python3 LLVM_CONFIG=llvm-config BUILD=release SANITIZE=0 test

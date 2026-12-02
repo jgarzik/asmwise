@@ -3,7 +3,10 @@
 #include "core/bits.hpp"
 #include "diag_table.hpp"
 
+#include <llvm/Config/llvm-config.h>
+#include <llvm/BinaryFormat/COFF.h>
 #include <llvm/BinaryFormat/Dwarf.h>
+#include <llvm/BinaryFormat/ELF.h>
 #include <llvm/MC/MCAsmBackend.h>
 #include <llvm/MC/MCAsmInfo.h>
 #include <llvm/MC/MCAssembler.h>
@@ -25,6 +28,7 @@
 #include <llvm/MC/MCSubtargetInfo.h>
 #include <llvm/MC/MCSymbol.h>
 #include <llvm/MC/MCTargetOptions.h>
+#include <llvm/MC/SectionKind.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/SmallVectorMemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
@@ -36,6 +40,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace aw::obj {
 
@@ -49,6 +54,126 @@ void ensure_llvm_targets_initialized() {
         LLVMInitializeAArch64TargetInfo();
         LLVMInitializeAArch64TargetMC();
     });
+}
+
+// ---- LLVM 18..23+ MC API compatibility adapters (C++23 requires-expressions) ----
+
+template <typename RegistryT = llvm::TargetRegistry>
+const llvm::Target* lookup_llvm_target(const llvm::Triple& triple, const std::string& triple_str,
+                                       std::string& err) {
+    if constexpr (requires { RegistryT::lookupTarget(triple, err); }) {
+        return RegistryT::lookupTarget(triple, err);
+    } else {
+        return RegistryT::lookupTarget(triple_str, err);
+    }
+}
+
+template <typename TargetT>
+llvm::MCRegisterInfo* create_mc_reg_info(const TargetT* target, const llvm::Triple& triple,
+                                         const std::string& triple_str) {
+    if constexpr (requires { target->createMCRegInfo(triple); }) {
+        return target->createMCRegInfo(triple);
+    } else {
+        return target->createMCRegInfo(triple_str);
+    }
+}
+
+template <typename TargetT>
+llvm::MCAsmInfo* create_mc_asm_info(const TargetT* target, const llvm::MCRegisterInfo& mri,
+                                    const llvm::Triple& triple, const std::string& triple_str,
+                                    const llvm::MCTargetOptions& opts) {
+    if constexpr (requires { target->createMCAsmInfo(mri, triple, opts); }) {
+        return target->createMCAsmInfo(mri, triple, opts);
+    } else {
+        return target->createMCAsmInfo(mri, triple_str, opts);
+    }
+}
+
+template <typename TargetT>
+llvm::MCSubtargetInfo* create_mc_subtarget_info(const TargetT* target, const llvm::Triple& triple,
+                                                const std::string& triple_str) {
+    if constexpr (requires { target->createMCSubtargetInfo(triple, "", ""); }) {
+        return target->createMCSubtargetInfo(triple, "", "");
+    } else {
+        return target->createMCSubtargetInfo(triple_str, "", "");
+    }
+}
+
+template <typename TargetT>
+llvm::MCStreamer* create_mc_object_streamer(
+    const TargetT* target, const llvm::Triple& triple, llvm::MCContext& ctx,
+    std::unique_ptr<llvm::MCAsmBackend> mab, std::unique_ptr<llvm::MCObjectWriter> mow,
+    std::unique_ptr<llvm::MCCodeEmitter> mce, const llvm::MCSubtargetInfo& sti) {
+    if constexpr (requires {
+                      target->createMCObjectStreamer(triple, ctx, std::move(mab), std::move(mow),
+                                                     std::move(mce), sti);
+                  }) {
+        return target->createMCObjectStreamer(triple, ctx, std::move(mab), std::move(mow),
+                                              std::move(mce), sti);
+    } else {
+        return target->createMCObjectStreamer(triple, ctx, std::move(mab), std::move(mow),
+                                              std::move(mce), sti,
+                                              /*RelaxAll=*/false,
+                                              /*IncrementalLinkerCompatible=*/false,
+                                              /*DWARFMustBeAtTheEnd=*/false);
+    }
+}
+
+template <typename StreamerT>
+void emit_cfi_sections_compat(StreamerT& streamer, bool eh, bool debug) {
+    if constexpr (requires { streamer.emitCFISections(eh, debug, false); }) {
+        streamer.emitCFISections(eh, debug, false);
+    } else {
+        streamer.emitCFISections(eh, debug);
+    }
+}
+
+template <typename StreamerT, typename FixupT = llvm::MCFixup>
+void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std::size_t len,
+                             const llvm::MCExpr* expr, llvm::MCFixupKind fk,
+                             bool is_pcrel = false) {
+    if constexpr (requires {
+                      streamer.ensureHeadroom(len);
+                      streamer.addFixup(expr, fk, is_pcrel);
+                      streamer.appendContents(llvm::ArrayRef<char>{});
+                  }) {
+        streamer.ensureHeadroom(len);
+        streamer.addFixup(expr, fk, is_pcrel);
+        streamer.appendContents(
+            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
+    } else if constexpr (requires {
+                             streamer.ensureHeadroom(len);
+                             streamer.getCurrentFragment()->addFixup(
+                                 FixupT::create(0u, expr, fk, is_pcrel));
+                             streamer.appendContents(llvm::ArrayRef<char>{});
+                         }) {
+        streamer.ensureHeadroom(len);
+        auto* f = streamer.getCurrentFragment();
+        f->addFixup(FixupT::create(static_cast<uint32_t>(f->getSize()), expr, fk, is_pcrel));
+        streamer.appendContents(
+            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
+    } else if constexpr (requires {
+                             streamer.ensureHeadroom(len);
+                             streamer.addFixup(expr, fk);
+                             streamer.appendContents(llvm::ArrayRef<char>{});
+                         }) {
+        streamer.ensureHeadroom(len);
+        streamer.addFixup(expr, fk);
+        streamer.appendContents(
+            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
+    } else if constexpr (requires { streamer.getOrCreateDataFragment(); }) {
+        (void)is_pcrel;
+        llvm::MCDataFragment* df = streamer.getOrCreateDataFragment();
+        uint32_t frag_off = static_cast<uint32_t>(df->getContents().size());
+        df->getContents().append(reinterpret_cast<const char*>(insn_bytes),
+                                 reinterpret_cast<const char*>(insn_bytes + len));
+        df->getFixups().push_back(FixupT::create(frag_off, expr, fk));
+    } else {
+        (void)expr;
+        (void)fk;
+        (void)is_pcrel;
+        streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
+    }
 }
 
 std::string build_llvm_triple(const ObjectFile& obj) {
@@ -69,71 +194,209 @@ std::string mangle_symbol(const ObjectFile& obj, const std::string& name) {
     return name;
 }
 
-std::optional<llvm::MCFixupKind> map_fixup_kind(const ObjectFile& obj, RelocType rt,
-                                                const llvm::MCAsmBackend& mab) {
+std::optional<llvm::MCFixupKind> map_aarch64_fixup_kind(RelocType rt,
+                                                        const llvm::MCAsmBackend& mab) {
     switch (rt) {
-        case RelocType::Abs64: return llvm::FK_Data_8;
-        case RelocType::Abs32: return llvm::FK_Data_4;
-        case RelocType::X86_PC32: return llvm::FK_PCRel_4;
         case RelocType::Arm64_Call26:
             if (auto k = mab.getFixupKind("R_AARCH64_CALL26")) return k;
             if (auto k = mab.getFixupKind("ARM64_RELOC_BRANCH26")) return k;
             if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_BRANCH26")) return k;
-            return llvm::FK_PCRel_4;
+            return llvm::FK_Data_4;
         case RelocType::Arm64_Jump26:
             if (auto k = mab.getFixupKind("R_AARCH64_JUMP26")) return k;
             if (auto k = mab.getFixupKind("ARM64_RELOC_BRANCH26")) return k;
             if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_BRANCH26")) return k;
-            return llvm::FK_PCRel_4;
+            return llvm::FK_Data_4;
         case RelocType::Arm64_CondBr19:
             if (auto k = mab.getFixupKind("R_AARCH64_CONDBR19")) return k;
-            return llvm::FK_PCRel_4;
+            return llvm::FK_Data_4;
         case RelocType::Arm64_Adrp21:
             if (auto k = mab.getFixupKind("R_AARCH64_ADR_PREL_PG_HI21")) return k;
             if (auto k = mab.getFixupKind("ARM64_RELOC_PAGE21")) return k;
             if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_PAGEBASE_REL21")) return k;
-            return llvm::FK_PCRel_4;
+            return llvm::FK_Data_4;
         case RelocType::Arm64_AddLo12:
             if (auto k = mab.getFixupKind("R_AARCH64_ADD_ABS_LO12_NC")) return k;
             if (auto k = mab.getFixupKind("ARM64_RELOC_PAGEOFF12")) return k;
             if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_PAGEOFFSET_12A")) return k;
             return llvm::FK_Data_4;
+        default: return std::nullopt;
     }
-    (void)obj;
-    return std::nullopt;
 }
 
-// Emit a byte chunk with fixups directly into LLVM MC's current MCDataFragment.
+// Emit a byte chunk with relocations portably across LLVM 18..23+.
+// Byte-replacing relocations (Abs64, Abs32, X86_PC32) use public MCStreamer::emitValue,
+// completely avoiding FK_PCRel_4 (removed in LLVM 21+). In-place AArch64 instruction
+// fixups use ensureHeadroom/addFixup/appendContents on LLVM 21+ and MCDataFragment on LLVM 18-20.
 void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
                             const llvm::MCAsmBackend& mab, const ObjectFile& obj,
                             std::span<const uint8_t> bytes,
                             std::span<const Relocation> relocs, uint64_t base_offset) {
     if (bytes.empty()) return;
-    llvm::MCDataFragment* df = streamer.getOrCreateDataFragment();
-    uint32_t frag_base = static_cast<uint32_t>(df->getContents().size());
-    df->getContents().append(reinterpret_cast<const char*>(bytes.data()),
-                             reinterpret_cast<const char*>(bytes.data() + bytes.size()));
 
+    std::vector<const Relocation*> active;
     for (const auto& r : relocs) {
-        if (r.offset < base_offset || r.offset >= base_offset + bytes.size()) continue;
-        uint32_t local_off = static_cast<uint32_t>(r.offset - base_offset);
-        llvm::MCSymbol* sym = ctx.getOrCreateSymbol(mangle_symbol(obj, r.symbol));
-        streamer.getAssembler().registerSymbol(*sym);
-        const llvm::MCExpr* expr = llvm::MCSymbolRefExpr::create(sym, ctx);
-        int64_t add = r.addend;
-        // LLVM's FK_PCRel_4 on ELF/Mach-O/COFF already adds PC-relative offset from fixup start
-        // on COFF/Mach-O, whereas ELF R_X86_64_PC32 expects addend = -4 (already encoded in r.addend).
-        if (r.type == RelocType::X86_PC32 && obj.format != ObjectFormat::ELF64) {
-            add += 4;
-        }
-        if (add != 0) {
-            expr = llvm::MCBinaryExpr::createAdd(expr, llvm::MCConstantExpr::create(add, ctx), ctx);
-        }
-        auto fk = map_fixup_kind(obj, r.type, mab);
-        if (fk.has_value()) {
-            df->getFixups().push_back(llvm::MCFixup::create(frag_base + local_off, expr, *fk));
+        if (r.offset >= base_offset && r.offset < base_offset + bytes.size()) {
+            active.push_back(&r);
         }
     }
+    if (active.empty()) {
+        streamer.emitBytes(
+            llvm::StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        return;
+    }
+
+    std::sort(active.begin(), active.end(),
+              [](const Relocation* a, const Relocation* b) { return a->offset < b->offset; });
+
+    std::size_t cursor = 0;
+    for (const Relocation* rp : active) {
+        const Relocation& r = *rp;
+        std::size_t local_off = static_cast<std::size_t>(r.offset - base_offset);
+        if (local_off < cursor) continue;
+
+        if (local_off > cursor) {
+            streamer.emitBytes(llvm::StringRef(
+                reinterpret_cast<const char*>(bytes.data() + cursor), local_off - cursor));
+            cursor = local_off;
+        }
+
+        llvm::MCSymbol* sym = ctx.getOrCreateSymbol(mangle_symbol(obj, r.symbol));
+        streamer.visitUsedSymbol(*sym);
+        const llvm::MCExpr* expr = llvm::MCSymbolRefExpr::create(sym, ctx);
+        int64_t add = r.addend;
+
+        switch (r.type) {
+            case RelocType::Abs64:
+                if (local_off + 8 <= bytes.size()) {
+                    if (add != 0) {
+                        expr = llvm::MCBinaryExpr::createAdd(
+                            expr, llvm::MCConstantExpr::create(add, ctx), ctx);
+                    }
+                    streamer.emitValue(expr, 8);
+                    cursor = local_off + 8;
+                }
+                break;
+            case RelocType::Abs32:
+                if (local_off + 4 <= bytes.size()) {
+                    if (add != 0) {
+                        expr = llvm::MCBinaryExpr::createAdd(
+                            expr, llvm::MCConstantExpr::create(add, ctx), ctx);
+                    }
+                    streamer.emitValue(expr, 4);
+                    cursor = local_off + 4;
+                }
+                break;
+            case RelocType::X86_PC32:
+                if (local_off + 4 <= bytes.size()) {
+                    if (obj.format == ObjectFormat::MachO64) {
+                        // Mach-O disallows `(undef_sym - here)` subtraction; emit a native
+                        // 4-byte PC-relative fixup directly (MachOObjectWriter adds +4 to
+                        // the fixup value, so passing `add` = -4 yields exact 0x00000000).
+                        if (add != 0) {
+                            expr = llvm::MCBinaryExpr::createAdd(
+                                expr, llvm::MCConstantExpr::create(add, ctx), ctx);
+                        }
+                        const uint8_t zeros[4] = {0, 0, 0, 0};
+#if LLVM_VERSION_MAJOR < 21
+                        emit_patched_insn_bytes(streamer, zeros, 4, expr, llvm::FK_PCRel_4, true);
+#else
+                        emit_patched_insn_bytes(streamer, zeros, 4, expr, llvm::FK_Data_4, true);
+#endif
+                    } else {
+                        // Emit `(sym + add) - here` (4 bytes): `here` is at the start of the
+                        // 4-byte displacement field, so with `add = -4` (x86-64 RIP = field + 4)
+                        // this produces R_X86_64_PC32 (ELF) / IMAGE_REL_AMD64_REL32 (COFF).
+                        llvm::MCSymbol* here = ctx.createTempSymbol("pcrel");
+                        streamer.emitLabel(here);
+                        if (add != 0) {
+                            expr = llvm::MCBinaryExpr::createAdd(
+                                expr, llvm::MCConstantExpr::create(add, ctx), ctx);
+                        }
+                        const llvm::MCExpr* diff = llvm::MCBinaryExpr::createSub(
+                            expr, llvm::MCSymbolRefExpr::create(here, ctx), ctx);
+                        streamer.emitValue(diff, 4);
+                    }
+                    cursor = local_off + 4;
+                }
+                break;
+            case RelocType::Arm64_Call26:
+            case RelocType::Arm64_Jump26:
+            case RelocType::Arm64_CondBr19:
+            case RelocType::Arm64_Adrp21:
+            case RelocType::Arm64_AddLo12:
+                if (local_off + 4 <= bytes.size()) {
+                    if (add != 0) {
+                        expr = llvm::MCBinaryExpr::createAdd(
+                            expr, llvm::MCConstantExpr::create(add, ctx), ctx);
+                    }
+                    auto fk = map_aarch64_fixup_kind(r.type, mab);
+                    if (fk.has_value()) {
+                        emit_patched_insn_bytes(streamer, bytes.data() + local_off, 4, expr, *fk);
+                    } else {
+                        streamer.emitBytes(llvm::StringRef(
+                            reinterpret_cast<const char*>(bytes.data() + local_off), 4));
+                    }
+                    cursor = local_off + 4;
+                }
+                break;
+        }
+    }
+
+    if (cursor < bytes.size()) {
+        streamer.emitBytes(llvm::StringRef(
+            reinterpret_cast<const char*>(bytes.data() + cursor), bytes.size() - cursor));
+    }
+}
+
+// Emit a 4-byte DWARF section-relative offset (relocated on ELF/COFF, section-offset on Mach-O).
+void emit_dwarf_sec_offset(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
+                           const ObjectFile& obj, llvm::MCSymbol* sym, int32_t macho_offset) {
+    switch (obj.format) {
+        case ObjectFormat::ELF64:
+            streamer.emitValue(llvm::MCSymbolRefExpr::create(sym, ctx), 4);
+            break;
+        case ObjectFormat::COFF64:
+            streamer.emitCOFFSecRel32(sym, 0);
+            break;
+        case ObjectFormat::MachO64:
+            streamer.emitInt32(macho_offset);
+            break;
+    }
+}
+
+// Resolve an MC section for a static data symbol (supports .rodata, .data, .bss, and custom).
+template <typename CtxT>
+llvm::MCSection* resolve_data_section(CtxT& ctx, const llvm::MCObjectFileInfo& mofi,
+                                      const ObjectFile& obj, const std::string& name) {
+    if (name == ".data") return mofi.getDataSection();
+    if (name == ".rodata") return mofi.getReadOnlySection();
+    if (name == ".bss") return mofi.getBSSSection();
+
+    switch (obj.format) {
+        case ObjectFormat::ELF64:
+            return ctx.getELFSection(name, llvm::ELF::SHT_PROGBITS,
+                                     llvm::ELF::SHF_ALLOC | llvm::ELF::SHF_WRITE);
+        case ObjectFormat::COFF64: {
+            unsigned chars = llvm::COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                             llvm::COFF::IMAGE_SCN_MEM_READ | llvm::COFF::IMAGE_SCN_MEM_WRITE;
+            if constexpr (requires { ctx.getCOFFSection(name, chars); }) {
+                return ctx.getCOFFSection(name, chars);
+            } else {
+                return ctx.getCOFFSection(name, chars, llvm::SectionKind::getData());
+            }
+        }
+        case ObjectFormat::MachO64: {
+            // Mach-O section names are limited to 16 chars and usually use `__name`
+            std::string sec_name = name;
+            if (!sec_name.empty() && sec_name[0] == '.') {
+                sec_name = "__" + sec_name.substr(1);
+            }
+            if (sec_name.size() > 16) sec_name.resize(16);
+            return ctx.getMachOSection("__DATA", sec_name, 0, llvm::SectionKind::getData());
+        }
+    }
+    return mofi.getReadOnlySection();
 }
 
 // Emit minimal DWARF v5 .debug_abbrev + .debug_info + .debug_str compilation unit + subprograms.
@@ -147,10 +410,12 @@ void emit_dwarf5_info(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
     if (!abbrev_sec || !info_sec || !str_sec) return;
 
     // 1. .debug_str: producer + main source filename
+    constexpr char kProducer[] = "asmwise 1.0.0";
+    constexpr int32_t kProducerLen = static_cast<int32_t>(sizeof(kProducer));  // includes NUL (14)
     streamer.switchSection(str_sec);
     llvm::MCSymbol* prod_sym = ctx.createTempSymbol("dstr_prod");
     streamer.emitLabel(prod_sym);
-    streamer.emitBytes(llvm::StringRef("asmwise 0.1.0\0", 14));
+    streamer.emitBytes(llvm::StringRef(kProducer, sizeof(kProducer)));
 
     llvm::MCSymbol* file_sym = ctx.createTempSymbol("dstr_file");
     streamer.emitLabel(file_sym);
@@ -212,19 +477,25 @@ void emit_dwarf5_info(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
     streamer.emitInt16(5);                                  // DWARF version 5
     streamer.emitInt8(llvm::dwarf::DW_UT_compile);          // DW_UT_compile
     streamer.emitInt8(8);                                   // 64-bit address size
-    streamer.emitInt32(0);                                  // abbrev offset = 0
+    emit_dwarf_sec_offset(streamer, ctx, obj, abbrev_start, 0);
 
     // DIE 1: compile_unit
     streamer.emitULEB128IntValue(1);
-    streamer.emitInt32(0);                                  // producer at .debug_str+0
+    emit_dwarf_sec_offset(streamer, ctx, obj, prod_sym, 0);
     streamer.emitInt16(llvm::dwarf::DW_LANG_Mips_Assembler);
-    streamer.emitInt32(14);                                 // file at .debug_str+14
+    emit_dwarf_sec_offset(streamer, ctx, obj, file_sym, kProducerLen);
     streamer.emitSymbolValue(text_start, 8);
     const llvm::MCExpr* text_size = llvm::MCBinaryExpr::createSub(
         llvm::MCSymbolRefExpr::create(text_end, ctx),
         llvm::MCSymbolRefExpr::create(text_start, ctx), ctx);
     streamer.emitValue(text_size, 8);
-    if (line_sec) streamer.emitInt32(0);                    // stmt_list = .debug_line+0
+    if (line_sec) {
+        if (llvm::MCSymbol* line_sym = streamer.getDwarfLineTableSymbol(0)) {
+            emit_dwarf_sec_offset(streamer, ctx, obj, line_sym, 0);
+        } else {
+            streamer.emitInt32(0);
+        }
+    }
 
     // Children: DW_TAG_subprogram for each function
     for (const auto& fn : obj.functions) {
@@ -246,7 +517,7 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     std::string triple_str = build_llvm_triple(obj);
     llvm::Triple triple(triple_str);
     std::string err;
-    const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple_str, err);
+    const llvm::Target* target = lookup_llvm_target(triple, triple_str, err);
     if (!target) {
         return unexpected(diag.error(
             gen::diag_id(gen::DiagCode::E0703), SourceSpan{},
@@ -256,10 +527,11 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     llvm::MCTargetOptions mc_opts;
     mc_opts.Dwarf64 = false;
 
-    std::unique_ptr<llvm::MCRegisterInfo> mri(target->createMCRegInfo(triple_str));
-    std::unique_ptr<llvm::MCAsmInfo> mai(target->createMCAsmInfo(*mri, triple_str, mc_opts));
+    std::unique_ptr<llvm::MCRegisterInfo> mri(create_mc_reg_info(target, triple, triple_str));
+    std::unique_ptr<llvm::MCAsmInfo> mai(
+        create_mc_asm_info(target, *mri, triple, triple_str, mc_opts));
     std::unique_ptr<llvm::MCInstrInfo> mii(target->createMCInstrInfo());
-    std::unique_ptr<llvm::MCSubtargetInfo> sti(target->createMCSubtargetInfo(triple_str, "", ""));
+    std::unique_ptr<llvm::MCSubtargetInfo> sti(create_mc_subtarget_info(target, triple, triple_str));
 
     llvm::MCContext ctx(triple, mai.get(), mri.get(), sti.get());
     std::unique_ptr<llvm::MCObjectFileInfo> mofi(
@@ -275,10 +547,8 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     const llvm::MCAsmBackend* mab_ptr = mab.get();
     std::unique_ptr<llvm::MCObjectWriter> mow(mab->createObjectWriter(os));
 
-    std::unique_ptr<llvm::MCStreamer> streamer_base(target->createMCObjectStreamer(
-        triple, ctx, std::move(mab), std::move(mow), std::move(mce), *sti,
-        /*RelaxAll=*/false, /*IncrementalLinkerCompatible=*/false,
-        /*DWARFMustBeAtTheEnd=*/false));
+    std::unique_ptr<llvm::MCStreamer> streamer_base(create_mc_object_streamer(
+        target, triple, ctx, std::move(mab), std::move(mow), std::move(mce), *sti));
     auto* streamer = static_cast<llvm::MCObjectStreamer*>(streamer_base.get());
 
     streamer->initSections(false, *sti);
@@ -286,7 +556,7 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     // Register DWARF v5 source files for .debug_line
     if (obj.emit_debug_unwind) {
         if (obj.format != ObjectFormat::COFF64) {
-            streamer->emitCFISections(true, false);
+            emit_cfi_sections_compat(*streamer, true, false);
         }
         if (obj.source_files.empty()) {
             ctx.setMCLineTableRootFile(0, ".", "module.aw", std::nullopt, std::nullopt);
@@ -347,6 +617,13 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
         std::size_t cfi_idx = 0;
         bool win_prolog_ended = (use_win_seh && obj.arch == gen::ArchKind::AArch64);
 
+        auto emit_win_push_reg = [&](uint16_t dwarf_reg) {
+            if (obj.arch != gen::ArchKind::X86_64) return;
+            if (auto llvm_reg = mri->getLLVMRegNum(dwarf_reg, /*isEH=*/false); llvm_reg.has_value()) {
+                streamer->emitWinCFIPushReg(llvm::MCRegister(*llvm_reg));
+            }
+        };
+
         auto emit_cfi_at = [&](uint64_t rel_off) {
             while (cfi_idx < fn.cfi_ops.size() && fn.cfi_ops[cfi_idx].offset == rel_off) {
                 const auto& c = fn.cfi_ops[cfi_idx].op;
@@ -369,9 +646,10 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
                 } else if (use_win_seh) {
                     switch (c.kind) {
                         case mir::CfiKind::PushReg:
-                            if (obj.arch == gen::ArchKind::X86_64) {
-                                streamer->emitWinCFIPushReg(llvm::MCRegister(c.seh_reg));
-                            }
+                            emit_win_push_reg(c.dwarf_reg);
+                            break;
+                        case mir::CfiKind::DefCfaOffset:
+                            if (c.dwarf_reg != 0) emit_win_push_reg(c.dwarf_reg);
                             break;
                         case mir::CfiKind::AllocStack:
                             if (c.offset > 0) {
@@ -436,10 +714,9 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     llvm::MCSymbol* text_end = ctx.createTempSymbol("text_end");
     streamer->emitLabel(text_end);
 
-    // ---- 2. Emit static data symbols (.rodata / .data) ----
+    // ---- 2. Emit static data symbols (.rodata / .data / .bss / custom) ----
     for (const auto& ds : obj.data_symbols) {
-        llvm::MCSection* sec = (ds.section == ".data") ? mofi->getDataSection()
-                                                       : mofi->getReadOnlySection();
+        llvm::MCSection* sec = resolve_data_section(ctx, *mofi, obj, ds.section);
         streamer->switchSection(sec);
         streamer->emitValueToAlignment(llvm::Align(std::max<uint32_t>(1, ds.align)));
         llvm::MCSymbol* sym = ctx.getOrCreateSymbol(mangle_symbol(obj, ds.name));
@@ -448,7 +725,11 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
             streamer->emitSymbolAttribute(sym, llvm::MCSA_ELF_TypeObject);
         }
         streamer->emitLabel(sym);
-        emit_bytes_with_relocs(*streamer, ctx, *mab_ptr, obj, ds.bytes, ds.relocs, 0);
+        if (ds.section == ".bss" && ds.relocs.empty()) {
+            streamer->emitZeros(ds.bytes.size());
+        } else {
+            emit_bytes_with_relocs(*streamer, ctx, *mab_ptr, obj, ds.bytes, ds.relocs, 0);
+        }
         if (obj.format == ObjectFormat::ELF64) {
             streamer->emitELFSize(sym, llvm::MCConstantExpr::create(
                                            static_cast<int64_t>(ds.bytes.size()), ctx));
