@@ -12,8 +12,13 @@
 #include "mir/layout.hpp"
 #include "mir/lower.hpp"
 #include "mir/pass_manager.hpp"
+#include "mir/regalloc.hpp"
+#include "mir/verify_context.hpp"
 #include "mir/verify_flags.hpp"
 #include "mir/verify_liveness.hpp"
+#include "mir/verify_locks.hpp"
+#include "mir/verify_ownership.hpp"
+#include "mir/verify_refine.hpp"
 #include "mir/verify_results.hpp"
 #include "mir/verify_stack.hpp"
 #include "obj/llvm_writer.hpp"
@@ -301,11 +306,17 @@ int run_cli(int argc, char** argv) {
         }
 
         mir::CfgBuildPass<Arch> cfg_pass;
+        mir::NoSpillRegAllocPass<Arch> regalloc_pass;
         mir::StackVerifyPass<Arch> stack_pass;
         mir::LivenessVerifyPass<Arch> live_pass;
         mir::FlagVerifyPass<Arch> flag_pass;
         mir::ResultVerifyPass<Arch> res_pass;
-        mir::run_pipeline<Arch>(*mir_mod, diag, cfg_pass, stack_pass, live_pass, flag_pass, res_pass);
+        mir::ContextVerifyPass<Arch> ctx_pass;
+        mir::OwnershipVerifyPass<Arch> own_pass;
+        mir::RefinementVerifyPass<Arch> ref_pass;
+        mir::LockVerifyPass<Arch> lock_pass;
+        mir::run_pipeline<Arch>(*mir_mod, diag, cfg_pass, regalloc_pass, stack_pass, live_pass,
+                                flag_pass, res_pass, ctx_pass, own_pass, ref_pass, lock_pass);
 
         if (opts.dump_cfg) {
             std::printf("%s", mir::dump_cfg(*mir_mod).c_str());

@@ -36,7 +36,7 @@ struct RegBinding {
 template <arch::TargetArch Arch>
 struct LowerState {
     const fe::AstContext& ast;
-    const sema::HirModule& hir;
+    sema::HirModule& hir;
     DiagEngine& diag;
     sema::ComptimeEval ct;
 
@@ -54,7 +54,7 @@ struct LowerState {
     // Active loop break/continue labels
     std::vector<std::pair<std::string, std::string>> loop_stack;
 
-    LowerState(const fe::AstContext& a, const sema::HirModule& h, DiagEngine& d)
+    LowerState(const fe::AstContext& a, sema::HirModule& h, DiagEngine& d)
         : ast(a), hir(h), diag(d), ct(a, h, d) {}
 
     std::string fresh_label(std::string_view prefix) {
@@ -980,8 +980,7 @@ struct LowerState {
                 start_block(std::string(s.name));
             },
             [&](const fe::RegDeclStmt& s) {
-                sema::TypeArena copy = hir.types;
-                sema::TypeId ty = s.type.is_valid() ? ct.resolve_type_expr(s.type, copy)
+                sema::TypeId ty = s.type.is_valid() ? ct.resolve_type_expr(s.type, hir.types)
                                                     : hir.types.ty_u64;
                 if (s.is_auto) {
                     VRegId vid{static_cast<uint32_t>(fn->vregs.size())};
@@ -1280,10 +1279,9 @@ struct LowerState {
         for (fe::StmtId sid : stmts) {
             const auto& sn = ast.stmts[sid];
             if (auto* ld = std::get_if<fe::LocalDeclStmt>(&sn.kind)) {
-                sema::TypeArena copy = hir.types;
-                sema::TypeId ty = ct.resolve_type_expr(ld->type, copy);
-                uint32_t sz = static_cast<uint32_t>(std::max<uint64_t>(1, copy.size_of(ty)));
-                uint32_t al = static_cast<uint32_t>(std::max<uint64_t>(1, copy.align_of(ty)));
+                sema::TypeId ty = ct.resolve_type_expr(ld->type, hir.types);
+                uint32_t sz = static_cast<uint32_t>(std::max<uint64_t>(1, hir.types.size_of(ty)));
+                uint32_t al = static_cast<uint32_t>(std::max<uint64_t>(1, hir.types.align_of(ty)));
                 if (ld->align_expr.is_valid()) {
                     auto ae = ct.eval_int(ld->align_expr);
                     if (ae.has_value() && *ae > 0) al = std::max(al, static_cast<uint32_t>(*ae));
@@ -1312,7 +1310,7 @@ struct LowerState {
 
 template <arch::TargetArch Arch>
 [[nodiscard]] Result<MirModule<Arch>> lower_hir_to_mir(
-    const fe::AstContext& ast, const sema::HirModule& hir, DiagEngine& diag) {
+    const fe::AstContext& ast, sema::HirModule& hir, DiagEngine& diag) {
     MirModule<Arch> mod;
     mod.target = hir.target;
 
