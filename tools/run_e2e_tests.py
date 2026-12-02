@@ -111,13 +111,10 @@ def main() -> int:
         host_arch = raw_arch
 
     native_triple: str | None = None
-    native_fmt: str | None = None
     if host_os == "Linux" and host_arch in ("x86_64", "aarch64"):
         native_triple = f"{host_arch}-linux-elf"
-        native_fmt = "elf"
     elif host_os == "Darwin" and host_arch in ("x86_64", "aarch64"):
         native_triple = f"{host_arch}-macos-macho"
-        native_fmt = "macho"
 
     cc = find_c_compiler(host_os) if native_triple else None
 
@@ -125,12 +122,12 @@ def main() -> int:
     failed = 0
 
     suites = [
-        ("x86_64", "*_x86_64.aw", [
+        ("*_x86_64.aw", [
             ("x86_64-linux-elf", ".elf.o", "elf"),
             ("x86_64-macos-macho", ".macho.o", "macho"),
             ("x86_64-windows-coff", ".coff.obj", "coff"),
         ]),
-        ("aarch64", "*_aarch64.aw", [
+        ("*_aarch64.aw", [
             ("aarch64-linux-elf", ".elf.o", "elf"),
             ("aarch64-macos-macho", ".macho.o", "macho"),
             ("aarch64-windows-coff", ".coff.obj", "coff"),
@@ -140,7 +137,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="asmwise_e2e_") as td:
         tmp = Path(td)
 
-        for arch, pattern, targets in suites:
+        for pattern, targets in suites:
             for aw_file in sorted(args.dir.glob(pattern)):
                 ok = True
                 for triple, ext, fmt in targets:
@@ -159,8 +156,7 @@ def main() -> int:
                             break
 
                     if triple == native_triple:
-                        assert native_fmt is not None
-                        if not verify_debug_and_unwind(out_p, native_fmt, aw_file.name):
+                        if not verify_debug_and_unwind(out_p, fmt, aw_file.name):
                             ok = False
                             break
                         exe_out = tmp / aw_file.stem

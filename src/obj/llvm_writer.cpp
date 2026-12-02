@@ -641,7 +641,8 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     streamer->switchSection(mofi->getTextSection());
     llvm::MCSymbol* text_start = ctx.createTempSymbol("text_start");
     streamer->emitLabel(text_start);
-    if (obj.arch == gen::ArchKind::AArch64 && obj.format == ObjectFormat::ELF64) {
+    if (!obj.functions.empty() && obj.arch == gen::ArchKind::AArch64 &&
+        obj.format == ObjectFormat::ELF64) {
         // ELF for ARM64 requires a `$x` mapping symbol so disassemblers decode `.text` as A64.
         llvm::MCSymbol* map_x = ctx.getOrCreateSymbol("$x");
         streamer->emitLabel(map_x);
