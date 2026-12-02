@@ -1,0 +1,663 @@
+# asmwise Formal Lexical & Operator Specification (Single Source of Truth)
+#
+# This file is the authoritative SSoT for:
+#   - TokenKind enum values (generated -> build/gen/token_table.hpp)
+#   - Reserved keyword table (generated -> kKeywords + lookup_keyword())
+#   - Punctuation & operator spellings and Pratt binary precedence table
+#   - Lexical & precedence tables embedded in spec/SPEC.md
+#
+# Do NOT duplicate these definitions in C++ headers or docs. Run `make codegen`
+# after editing this file.
+
+[meta]
+language = "asmwise"
+version = "1.0.0"
+file_extension = ".aw"
+
+[lexical_rules]
+line_comments = [";", "//"]
+block_comment_open = "/*"
+block_comment_close = "*/"
+ident_start = "[A-Za-z_]"
+ident_continue = "[A-Za-z0-9_]"
+dot_label = "\\.[A-Za-z_][A-Za-z0-9_]*"
+int_prefixes = ["0x", "0X", "0b", "0B", "0o", "0O"]
+digit_separator = "_"
+string_escapes = ["\\n", "\\r", "\\t", "\\0", "\\\\", "\\\"", "\\'", "\\xHH"]
+
+# ---- Special & Literal Tokens ----
+[[special]]
+name = "Eof"
+desc = "End of file"
+
+[[special]]
+name = "Newline"
+desc = "Statement terminator newline (\\n)"
+
+[[special]]
+name = "Ident"
+desc = "Identifier ([A-Za-z_][A-Za-z0-9_]*)"
+
+[[special]]
+name = "DotIdent"
+desc = "Local label identifier (.[A-Za-z_][A-Za-z0-9_]*)"
+
+[[special]]
+name = "IntLit"
+desc = "Integer literal (decimal, 0x hex, 0b binary, 0o octal, with '_' separators)"
+
+[[special]]
+name = "FloatLit"
+desc = "Floating-point literal (decimal with fraction/exponent)"
+
+[[special]]
+name = "StringLit"
+desc = "Double-quoted string literal with escapes"
+
+[[special]]
+name = "CharLit"
+desc = "Single-quoted character literal"
+
+# ---- Reserved Keywords ----
+[[keyword]]
+name = "KwImport"
+text = "import"
+group = "decl"
+
+[[keyword]]
+name = "KwPub"
+text = "pub"
+group = "decl"
+
+[[keyword]]
+name = "KwExtern"
+text = "extern"
+group = "decl"
+
+[[keyword]]
+name = "KwFn"
+text = "fn"
+group = "decl"
+
+[[keyword]]
+name = "KwStruct"
+text = "struct"
+group = "decl"
+
+[[keyword]]
+name = "KwUnion"
+text = "union"
+group = "decl"
+
+[[keyword]]
+name = "KwEnum"
+text = "enum"
+group = "decl"
+
+[[keyword]]
+name = "KwBitstruct"
+text = "bitstruct"
+group = "decl"
+
+[[keyword]]
+name = "KwLayout"
+text = "layout"
+group = "attr"
+
+[[keyword]]
+name = "KwConst"
+text = "const"
+group = "decl"
+
+[[keyword]]
+name = "KwStatic"
+text = "static"
+group = "decl"
+
+[[keyword]]
+name = "KwMut"
+text = "mut"
+group = "decl"
+
+[[keyword]]
+name = "KwStaticAssert"
+text = "static_assert"
+group = "decl"
+
+[[keyword]]
+name = "KwReg"
+text = "reg"
+group = "stmt"
+
+[[keyword]]
+name = "KwAuto"
+text = "auto"
+group = "stmt"
+
+[[keyword]]
+name = "KwLocal"
+text = "local"
+group = "stmt"
+
+[[keyword]]
+name = "KwScope"
+text = "scope"
+group = "stmt"
+
+[[keyword]]
+name = "KwIf"
+text = "if"
+group = "stmt"
+
+[[keyword]]
+name = "KwElse"
+text = "else"
+group = "stmt"
+
+[[keyword]]
+name = "KwWhile"
+text = "while"
+group = "stmt"
+
+[[keyword]]
+name = "KwLoop"
+text = "loop"
+group = "stmt"
+
+[[keyword]]
+name = "KwBreak"
+text = "break"
+group = "stmt"
+
+[[keyword]]
+name = "KwContinue"
+text = "continue"
+group = "stmt"
+
+[[keyword]]
+name = "KwMatch"
+text = "match"
+group = "stmt"
+
+[[keyword]]
+name = "KwReturn"
+text = "return"
+group = "stmt"
+
+[[keyword]]
+name = "KwCall"
+text = "call"
+group = "stmt"
+
+[[keyword]]
+name = "KwIgnoreResult"
+text = "ignore_result"
+group = "stmt"
+
+[[keyword]]
+name = "KwContext"
+text = "context"
+group = "context"
+
+[[keyword]]
+name = "KwHandler"
+text = "handler"
+group = "context"
+
+[[keyword]]
+name = "KwIn"
+text = "in"
+group = "stmt"
+
+[[keyword]]
+name = "KwMacro"
+text = "macro"
+group = "decl"
+
+[[keyword]]
+name = "KwComptime"
+text = "comptime"
+group = "comptime"
+
+[[keyword]]
+name = "KwFor"
+text = "for"
+group = "comptime"
+
+[[keyword]]
+name = "KwPinned"
+text = "pinned"
+group = "context"
+
+[[keyword]]
+name = "KwInput"
+text = "input"
+group = "context"
+
+[[keyword]]
+name = "KwScratch"
+text = "scratch"
+group = "context"
+
+[[keyword]]
+name = "KwExit"
+text = "exit"
+group = "context"
+
+[[keyword]]
+name = "KwAbi"
+text = "abi"
+group = "attr"
+
+[[keyword]]
+name = "KwFrame"
+text = "frame"
+group = "attr"
+
+[[keyword]]
+name = "KwFails"
+text = "fails"
+group = "attr"
+
+[[keyword]]
+name = "KwMustCheck"
+text = "must_check"
+group = "attr"
+
+[[keyword]]
+name = "KwClobbers"
+text = "clobbers"
+group = "attr"
+
+[[keyword]]
+name = "KwUnchecked"
+text = "unchecked"
+group = "attr"
+
+[[keyword]]
+name = "KwRawAsm"
+text = "raw_asm"
+group = "stmt"
+
+[[keyword]]
+name = "KwOptimize"
+text = "optimize"
+group = "attr"
+
+[[keyword]]
+name = "KwGuarded"
+text = "guarded"
+group = "attr"
+
+[[keyword]]
+name = "KwAcquires"
+text = "acquires"
+group = "attr"
+
+[[keyword]]
+name = "KwReleases"
+text = "releases"
+group = "attr"
+
+[[keyword]]
+name = "KwRequiresLock"
+text = "requires_lock"
+group = "attr"
+
+[[keyword]]
+name = "KwLikely"
+text = "likely"
+group = "hint"
+
+[[keyword]]
+name = "KwUnlikely"
+text = "unlikely"
+group = "hint"
+
+[[keyword]]
+name = "KwSizeof"
+text = "sizeof"
+group = "comptime"
+
+[[keyword]]
+name = "KwAlignof"
+text = "alignof"
+group = "comptime"
+
+[[keyword]]
+name = "KwOffsetof"
+text = "offsetof"
+group = "comptime"
+
+[[keyword]]
+name = "KwFields"
+text = "fields"
+group = "comptime"
+
+[[keyword]]
+name = "KwNull"
+text = "null"
+group = "literal"
+
+[[keyword]]
+name = "KwTrue"
+text = "true"
+group = "literal"
+
+[[keyword]]
+name = "KwFalse"
+text = "false"
+group = "literal"
+
+[[keyword]]
+name = "KwSection"
+text = "section"
+group = "attr"
+
+[[keyword]]
+name = "KwAlign"
+text = "align"
+group = "attr"
+
+# ---- Punctuation & Operators ----
+[[operator]]
+name = "LBrace"
+text = "{"
+group = "delim"
+
+[[operator]]
+name = "RBrace"
+text = "}"
+group = "delim"
+
+[[operator]]
+name = "LParen"
+text = "("
+group = "delim"
+
+[[operator]]
+name = "RParen"
+text = ")"
+group = "delim"
+
+[[operator]]
+name = "LBracket"
+text = "["
+group = "delim"
+
+[[operator]]
+name = "RBracket"
+text = "]"
+group = "delim"
+
+[[operator]]
+name = "Comma"
+text = ","
+group = "punct"
+
+[[operator]]
+name = "Colon"
+text = ":"
+group = "punct"
+
+[[operator]]
+name = "Semi"
+text = ";"
+group = "punct"
+note = "Reserved; ';' initiates a line comment"
+
+[[operator]]
+name = "Dot"
+text = "."
+group = "punct"
+
+[[operator]]
+name = "DotDot"
+text = ".."
+group = "punct"
+
+[[operator]]
+name = "At"
+text = "@"
+group = "punct"
+
+[[operator]]
+name = "Arrow"
+text = "->"
+group = "punct"
+
+[[operator]]
+name = "FatArrow"
+text = "=>"
+group = "punct"
+
+[[operator]]
+name = "Plus"
+text = "+"
+group = "binary"
+prec = 9
+assoc = "left"
+
+[[operator]]
+name = "Minus"
+text = "-"
+group = "binary"
+prec = 9
+assoc = "left"
+unary = true
+
+[[operator]]
+name = "Star"
+text = "*"
+group = "binary"
+prec = 10
+assoc = "left"
+
+[[operator]]
+name = "Slash"
+text = "/"
+group = "binary"
+prec = 10
+assoc = "left"
+
+[[operator]]
+name = "Percent"
+text = "%"
+group = "binary"
+prec = 10
+assoc = "left"
+
+[[operator]]
+name = "Amp"
+text = "&"
+group = "binary"
+prec = 5
+assoc = "left"
+unary = true
+
+[[operator]]
+name = "Pipe"
+text = "|"
+group = "binary"
+prec = 3
+assoc = "left"
+
+[[operator]]
+name = "Caret"
+text = "^"
+group = "binary"
+prec = 4
+assoc = "left"
+
+[[operator]]
+name = "Tilde"
+text = "~"
+group = "unary"
+unary = true
+
+[[operator]]
+name = "Bang"
+text = "!"
+group = "unary"
+unary = true
+
+[[operator]]
+name = "Hash"
+text = "#"
+group = "punct"
+
+[[operator]]
+name = "Eq"
+text = "="
+group = "assign"
+
+[[operator]]
+name = "EqEq"
+text = "=="
+group = "binary"
+prec = 6
+assoc = "left"
+
+[[operator]]
+name = "BangEq"
+text = "!="
+group = "binary"
+prec = 6
+assoc = "left"
+
+[[operator]]
+name = "Lt"
+text = "<"
+group = "binary"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "LtEq"
+text = "<="
+group = "binary"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "Gt"
+text = ">"
+group = "binary"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "GtEq"
+text = ">="
+group = "binary"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "LtS"
+text = "<s"
+group = "cmp_signed"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "LtEqS"
+text = "<=s"
+group = "cmp_signed"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "GtS"
+text = ">s"
+group = "cmp_signed"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "GtEqS"
+text = ">=s"
+group = "cmp_signed"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "LtU"
+text = "<u"
+group = "cmp_unsigned"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "LtEqU"
+text = "<=u"
+group = "cmp_unsigned"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "GtU"
+text = ">u"
+group = "cmp_unsigned"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "GtEqU"
+text = ">=u"
+group = "cmp_unsigned"
+prec = 7
+assoc = "left"
+
+[[operator]]
+name = "AmpAmp"
+text = "&&"
+group = "binary"
+prec = 2
+assoc = "left"
+
+[[operator]]
+name = "PipePipe"
+text = "||"
+group = "binary"
+prec = 1
+assoc = "left"
+
+[[operator]]
+name = "Shl"
+text = "<<"
+group = "binary"
+prec = 8
+assoc = "left"
+
+[[operator]]
+name = "Shr"
+text = ">>"
+group = "binary"
+prec = 8
+assoc = "left"
+
+[[operator]]
+name = "PlusEq"
+text = "+="
+group = "assign"
+
+[[operator]]
+name = "MinusEq"
+text = "-="
+group = "assign"
+
+[[operator]]
+name = "AmpEq"
+text = "&="
+group = "assign"
+
+[[operator]]
+name = "PipeEq"
+text = "|="
+group = "assign"
+
+[[operator]]
+name = "CaretEq"
+text = "^="
+group = "assign"
