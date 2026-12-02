@@ -10,7 +10,9 @@
 #include "frontend/parser.hpp"
 #include "mir/cfg.hpp"
 #include "mir/layout.hpp"
+#include "mir/lint_passes.hpp"
 #include "mir/lower.hpp"
+#include "mir/opt_passes.hpp"
 #include "mir/pass_manager.hpp"
 #include "mir/regalloc.hpp"
 #include "mir/verify_context.hpp"
@@ -315,8 +317,11 @@ int run_cli(int argc, char** argv) {
         mir::OwnershipVerifyPass<Arch> own_pass;
         mir::RefinementVerifyPass<Arch> ref_pass;
         mir::LockVerifyPass<Arch> lock_pass;
+        mir::MicroarchLintPass<Arch> lint_pass;
+        mir::OptInOptimizerPass<Arch> opt_pass(opts.optimize);
         mir::run_pipeline<Arch>(*mir_mod, diag, cfg_pass, regalloc_pass, stack_pass, live_pass,
-                                flag_pass, res_pass, ctx_pass, own_pass, ref_pass, lock_pass);
+                                flag_pass, res_pass, ctx_pass, own_pass, ref_pass, lock_pass,
+                                lint_pass, opt_pass);
 
         if (opts.dump_cfg) {
             std::printf("%s", mir::dump_cfg(*mir_mod).c_str());
@@ -324,6 +329,9 @@ int run_cli(int argc, char** argv) {
         if (diag.has_errors()) {
             std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
             return 1;
+        }
+        if (diag.warning_count() > 0) {
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
         }
 
         if (opts.emit_asm || opts.dump_mir) {

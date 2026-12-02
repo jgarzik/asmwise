@@ -323,6 +323,16 @@ void MacroExpander::expand_stmts(std::span<const fe::StmtId> in, std::vector<fe:
             std::vector<fe::StmtId> body;
             expand_stmts(ast_.stmt_lists.get(os->body), body, depth);
             ast_.stmts[sid].kind = fe::OptimizeStmt{ast_.stmt_lists.add(body)};
+        } else if (auto* ms = std::get_if<fe::MatchStmt>(&node.kind)) {
+            fe::MatchStmt copy = *ms;
+            for (auto& arm : copy.arms) {
+                if (!arm.body.empty()) {
+                    std::vector<fe::StmtId> ab;
+                    expand_stmts(ast_.stmt_lists.get(arm.body), ab, depth);
+                    arm.body = ast_.stmt_lists.add(ab);
+                }
+            }
+            ast_.stmts[sid].kind = std::move(copy);
         }
         out.push_back(sid);
     }

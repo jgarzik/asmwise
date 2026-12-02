@@ -1034,7 +1034,8 @@ OperandId Parser::parse_operand() {
     if (check(TokenKind::Ident) &&
         (peek().kind == TokenKind::Comma || peek().kind == TokenKind::Newline ||
          peek().kind == TokenKind::RParen || peek().kind == TokenKind::RBrace ||
-         peek().kind == TokenKind::Arrow || peek().kind == TokenKind::Eof)) {
+         peek().kind == TokenKind::Arrow || peek().kind == TokenKind::Eof ||
+         is_assign_op(peek().kind))) {
         Token id = advance();
         return ast_.operands.emplace(OperandNode{id.span, RegOrSymOp{id.text, {}}});
     }
@@ -1042,7 +1043,7 @@ OperandId Parser::parse_operand() {
         peek(2).kind == TokenKind::Ident &&
         (peek(3).kind == TokenKind::Comma || peek(3).kind == TokenKind::Newline ||
          peek(3).kind == TokenKind::RParen || peek(3).kind == TokenKind::Arrow ||
-         peek(3).kind == TokenKind::Eof)) {
+         peek(3).kind == TokenKind::Eof || is_assign_op(peek(3).kind))) {
         Token base = advance();
         advance();  // '.'
         Token sub = advance();

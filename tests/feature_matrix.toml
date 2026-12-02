@@ -1,0 +1,174 @@
+# Declarative Feature-Coverage Matrix for asmwise
+# Verified mechanically by tools/check_test_coverage.py during `make test`.
+# Every entry specifies the feature/capability and the test files + tokens proving coverage.
+
+[meta]
+description = "Ensures aggregate test suite covers 100% of Phases 1-6 features, ABIs, formats, and verifiers"
+
+[[feature]]
+id = "phase1.named_scoped_regs"
+phase = 1
+description = "Named, lexically scoped register bindings and subregister projections"
+patterns = ["reg ", ".u32", "scope"]
+search_dirs = ["tests/unit", "tests/e2e", "tests/diagnostics"]
+
+[[feature]]
+id = "phase1.reg_alias_collision"
+phase = 1
+description = "Overlapping physical register alias detection (E0301)"
+patterns = ["E0301"]
+search_dirs = ["tests/unit", "tests/diagnostics"]
+
+[[feature]]
+id = "phase1.typed_structs_explicit_layout"
+phase = 1
+description = "Typed structs with layout(explicit), @ offset, static_assert, sizeof/offsetof/alignof"
+patterns = ["layout(explicit)", "static_assert", "offsetof(", "alignof("]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase1.typed_mem_width_check"
+phase = 1
+description = "Typed memory operand field-width mismatch detection (E0204)"
+patterns = ["E0204"]
+search_dirs = ["tests/unit", "tests/diagnostics"]
+
+[[feature]]
+id = "phase1.stack_locals"
+phase = 1
+description = "Named stack local variables inside frame(auto)"
+patterns = ["local ", "frame(auto)"]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase2.functions_and_abis"
+phase = 2
+description = "First-class functions across all 5 ABIs (sysv64, win64, aapcs64, apple_arm64, win_arm64)"
+patterns = ["sysv64", "win64", "aapcs64", "apple_arm64", "win_arm64"]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase2.stack_verification"
+phase = 2
+description = "CFG stack depth merge (E0401), call alignment (E0402), callee-saved (E0403)"
+patterns = ["E0401", "E0402", "E0403"]
+search_dirs = ["tests/unit", "tests/diagnostics"]
+
+[[feature]]
+id = "phase2.static_aggregates_and_dispatch"
+phase = 2
+description = "Typed static designated initializers (..zero) and indexed dispatch tables"
+patterns = ["..zero", "static dispatch"]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase3.liveness_and_clobbers"
+phase = 3
+description = "Use-before-init (E0500) and use-after-clobber (E0501)"
+patterns = ["E0500", "E0501"]
+search_dirs = ["tests/unit", "tests/diagnostics"]
+
+[[feature]]
+id = "phase3.cpu_flag_tracking"
+phase = 3
+description = "First-class per-bit CPU flag tracking (E0502 clobber, E0503 undef, inc preserves CF)"
+patterns = ["E0502", "E0503", "good_cf"]
+search_dirs = ["tests/unit", "tests/diagnostics"]
+
+[[feature]]
+id = "phase3.must_check_results"
+phase = 3
+description = "Mandatory error-return checking (fails, must_check, else .err, ignore_result, E0504)"
+patterns = ["must_check", "ignore_result", "E0504"]
+search_dirs = ["tests/unit", "tests/diagnostics", "tests/e2e"]
+
+[[feature]]
+id = "phase4.structured_control_flow"
+phase = 4
+description = "Structured if/else, signed <s comparisons, while, match"
+patterns = ["if ", "while ", "match ", "<s"]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase4.typed_calls_parallel_moves"
+phase = 4
+description = "Typed calls with parallel-move cycle breaking (e.g. call c_sub(rsi, rdi))"
+patterns = ["call c_sub(rsi, rdi)"]
+search_dirs = ["tests/e2e"]
+
+[[feature]]
+id = "phase4.pseudo_instructions_and_sugar"
+phase = 4
+description = "Table-driven semantic pseudo-ops (zero, atomic.add) and algebraic sugar (+=/-=)"
+patterns = ["zero ", "zero.noflags", "atomic.add", "+="]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase5.contexts_and_handlers"
+phase = 5
+description = "Custom execution contexts, pinned regs, handlers, and E0405 contract checking"
+patterns = ["context ", "handler ", "E0405"]
+search_dirs = ["tests/unit", "tests/diagnostics"]
+
+[[feature]]
+id = "phase5.nospill_regalloc"
+phase = 5
+description = "Optional symbolic register allocation (reg x = auto(...)) failing with E0303 on spill"
+patterns = ["auto(caller_saved", "E0303"]
+search_dirs = ["tests/unit", "tests/diagnostics", "tests/e2e"]
+
+[[feature]]
+id = "phase5.semantic_macros_and_comptime"
+phase = 5
+description = "Hygienic typed AST macros (clobbers, E0122), comptime if/for, fields(), and semantic imports (E0101)"
+patterns = ["macro ", "comptime if", "comptime for", "fields(", "import ", "E0122", "E0101"]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase6.linear_ownership"
+phase = 6
+description = "Linear owned<T> / consume<T> leak (E0600) and use-after-consume (E0601) verification"
+patterns = ["owned<", "consume<", "E0600", "E0601"]
+search_dirs = ["tests/unit", "tests/diagnostics", "tests/e2e"]
+
+[[feature]]
+id = "phase6.bitstructs_and_refinement"
+phase = 6
+description = "Bitstruct mask/shift/width generation and nullable refinement checking (E0602)"
+patterns = ["bitstruct ", ".shift", "E0602"]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "phase6.concurrency_atomics_locks"
+phase = 6
+description = "atomic<T> (E0603), guarded(mutex) (E0604), and lock leak/double-lock (E0605)"
+patterns = ["atomic<", "guarded(", "acquires(", "releases(", "E0603", "E0604", "E0605"]
+search_dirs = ["tests/unit", "tests/diagnostics", "tests/e2e"]
+
+[[feature]]
+id = "safety.granular_unchecked_and_raw_asm"
+phase = 4
+description = "Granular unchecked(...) escape hatches and raw_asm blocks"
+patterns = ["unchecked(", "raw_asm"]
+search_dirs = ["tests/unit"]
+
+[[feature]]
+id = "opt.advisory_lints_and_opt_in_passes"
+phase = 4
+description = "Advisory lints W0001..W0004 and opt-in -O1 / optimize blocks"
+patterns = ["W0001", "W0002", "W0003", "W0004", "optimize {"]
+search_dirs = ["tests/unit", "tests/e2e"]
+
+[[feature]]
+id = "backend.x86_64_and_aarch64_diff_oracle"
+phase = 2
+description = "Byte-for-byte differential encoding oracle for both x86-64 and aarch64"
+patterns = ["X86_64_CASES", "AARCH64_CASES"]
+search_dirs = ["tools"]
+
+[[feature]]
+id = "backend.cross_platform_objects_and_unwind"
+phase = 2
+description = "ELF64, Mach-O64, PE/COFF64 with DWARF v5 (.debug_info/.debug_line/.eh_frame), SEH (.pdata/.xdata), compact unwind"
+patterns = [".eh_frame", ".debug_info", "__compact_unwind", ".pdata", ".xdata"]
+search_dirs = ["tests/unit", "tests/e2e"]
