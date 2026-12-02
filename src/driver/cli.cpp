@@ -9,6 +9,7 @@
 #include "frontend/loader.hpp"
 #include "frontend/parser.hpp"
 #include "mir/layout.hpp"
+#include "mir/lower.hpp"
 #include "obj/llvm_writer.hpp"
 #include "sema/comptime.hpp"
 #include "sema/resolver.hpp"
@@ -286,15 +287,43 @@ int run_cli(int argc, char** argv) {
         std::printf("%s", sema::dump_hir(hir).c_str());
     }
 
-    if (opts.check_only) {
-        return 0;
-    }
+    auto run_backend = [&]<arch::TargetArch Arch>() -> int {
+        auto mir_mod = mir::lower_hir_to_mir<Arch>(ast, hir, diag);
+        if (!mir_mod.has_value() || diag.has_errors()) {
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
+            return 1;
+        }
 
-    // M3 wires full HIR -> MIR lowering + static verifiers + opt-in optimizer -> LLVM MC object emission.
-    if (opts.output_path.empty()) {
-        opts.output_path = opts.input_path + ".o";
+        if (opts.emit_asm || opts.dump_mir) {
+            if constexpr (std::is_same_v<Arch, arch::X86_64>) {
+                std::printf("%s", arch::x86_64::print_module(*mir_mod).c_str());
+            } else {
+                std::printf("%s", arch::aarch64::print_module(*mir_mod).c_str());
+            }
+        }
+
+        if (opts.check_only) return 0;
+
+        auto obj = mir::layout_and_encode(*mir_mod, sm, opts.target.format,
+                                          opts.emit_debug_unwind, diag);
+        if (!obj.has_value() || diag.has_errors()) {
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
+            return 1;
+        }
+
+        if (opts.output_path.empty()) opts.output_path = opts.input_path + ".o";
+        auto wres = obj::write_object_file(*obj, opts.output_path, diag);
+        if (!wres.has_value() || diag.has_errors()) {
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
+            return 1;
+        }
+        return 0;
+    };
+
+    if (opts.target.arch == gen::ArchKind::X86_64) {
+        return run_backend.template operator()<arch::X86_64>();
     }
-    return 0;
+    return run_backend.template operator()<arch::AArch64>();
 }
 
 }  // namespace aw::driver

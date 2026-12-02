@@ -122,8 +122,11 @@ fe::StmtId MacroExpander::clone_stmt_with_subst(
             return ast_.stmts.emplace(fe::StmtNode{orig.span, fe::LabelStmt{name}});
         },
         [&](const fe::InstStmt& is) -> fe::StmtId {
+            auto orig_ops = ast_.operand_lists.get(is.operands);
+            std::vector<fe::OperandId> in_ops(orig_ops.begin(), orig_ops.end());
             std::vector<fe::OperandId> ops;
-            for (fe::OperandId oid : ast_.operand_lists.get(is.operands)) {
+            ops.reserve(in_ops.size());
+            for (fe::OperandId oid : in_ops) {
                 ops.push_back(subst_operand(oid, op_subst, lbl_subst));
             }
             fe::InstStmt nis = is;
@@ -131,8 +134,11 @@ fe::StmtId MacroExpander::clone_stmt_with_subst(
             return ast_.stmts.emplace(fe::StmtNode{orig.span, nis});
         },
         [&](const fe::ScopeStmt& sc) -> fe::StmtId {
+            auto orig_body = ast_.stmt_lists.get(sc.body);
+            std::vector<fe::StmtId> in_body(orig_body.begin(), orig_body.end());
             std::vector<fe::StmtId> inner;
-            for (fe::StmtId c : ast_.stmt_lists.get(sc.body)) {
+            inner.reserve(in_body.size());
+            for (fe::StmtId c : in_body) {
                 inner.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
             }
             return ast_.stmts.emplace(
@@ -140,8 +146,11 @@ fe::StmtId MacroExpander::clone_stmt_with_subst(
         },
         [&](const fe::CallStmt& cs) -> fe::StmtId {
             fe::CallStmt ncs = cs;
+            auto orig_args = ast_.operand_lists.get(cs.args);
+            std::vector<fe::OperandId> in_args(orig_args.begin(), orig_args.end());
             std::vector<fe::OperandId> args;
-            for (fe::OperandId oid : ast_.operand_lists.get(cs.args)) {
+            args.reserve(in_args.size());
+            for (fe::OperandId oid : in_args) {
                 args.push_back(subst_operand(oid, op_subst, lbl_subst));
             }
             ncs.args = ast_.operand_lists.add(args);
@@ -155,13 +164,13 @@ fe::StmtId MacroExpander::clone_stmt_with_subst(
         [&](const fe::IfStmt& ifs) -> fe::StmtId {
             fe::IfStmt nifs = ifs;
             nifs.cond = subst_expr(ifs.cond, op_subst);
+            auto orig_tb = ast_.stmt_lists.get(ifs.then_body);
+            auto orig_eb = ast_.stmt_lists.get(ifs.else_body);
+            std::vector<fe::StmtId> in_tb(orig_tb.begin(), orig_tb.end());
+            std::vector<fe::StmtId> in_eb(orig_eb.begin(), orig_eb.end());
             std::vector<fe::StmtId> tb, eb;
-            for (fe::StmtId c : ast_.stmt_lists.get(ifs.then_body)) {
-                tb.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
-            }
-            for (fe::StmtId c : ast_.stmt_lists.get(ifs.else_body)) {
-                eb.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
-            }
+            for (fe::StmtId c : in_tb) tb.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
+            for (fe::StmtId c : in_eb) eb.push_back(clone_stmt_with_subst(c, op_subst, lbl_subst));
             nifs.then_body = ast_.stmt_lists.add(tb);
             nifs.else_body = ast_.stmt_lists.add(eb);
             return ast_.stmts.emplace(fe::StmtNode{orig.span, nifs});
@@ -178,7 +187,9 @@ fe::StmtId MacroExpander::clone_stmt_with_subst(
 
 void MacroExpander::expand_stmts(std::span<const fe::StmtId> in, std::vector<fe::StmtId>& out,
                                  uint32_t depth) {
-    for (fe::StmtId sid : in) {
+    // Copy slice because recursive expansion may append to ast_.stmt_lists and reallocate it.
+    std::vector<fe::StmtId> input(in.begin(), in.end());
+    for (fe::StmtId sid : input) {
         const fe::StmtNode node = ast_.stmts[sid];
 
         if (auto* sa = std::get_if<fe::StaticAssertStmt>(&node.kind)) {
