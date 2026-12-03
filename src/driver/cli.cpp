@@ -6,6 +6,7 @@
 #include "core/diag.hpp"
 #include "core/intern.hpp"
 #include "core/overloaded.hpp"
+#include "core/version.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/loader.hpp"
 #include "frontend/parser.hpp"
@@ -45,8 +46,6 @@
 namespace aw::driver {
 
 namespace {
-
-constexpr const char* kAsmwiseVersion = "asmwise 0.1.0 (x86_64/aarch64 native assembler; GNU/macOS as compatible)";
 
 bool stdin_is_tty() noexcept {
 #if defined(_WIN32)
@@ -642,10 +641,10 @@ int run_cli(int argc, char** argv) {
 
     if (opts.print_version) {
         if (version_exit_immediate) {
-            std::printf("%s\n", kAsmwiseVersion);
+            std::printf("%s\n", kAsmwiseVersionBanner);
             return 0;
         }
-        std::fprintf(stderr, "%s\n", kAsmwiseVersion);
+        std::fprintf(stderr, "%s\n", kAsmwiseVersionBanner);
         if (opts.input_paths.empty() && !opts.encode_hex_line && opts.output_path.empty() &&
             stdin_is_tty()) {
             return 0;
