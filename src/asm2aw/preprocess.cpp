@@ -900,13 +900,11 @@ public:
 
         include_dirs_ = opts.include_dirs;
         if (!opts.source_name.empty() && opts.source_name != "-" && opts.source_name != "<stdin>") {
-            // If source_name ends with ` (+N files)`, extract the first file path
-            std::string_view sname = opts.source_name;
-            if (auto p = sname.find(" (+"); p != std::string_view::npos) sname = sname.substr(0, p);
             std::error_code ec;
-            auto parent = std::filesystem::path(sname).parent_path();
-            if (!parent.empty() && std::filesystem::exists(parent, ec)) {
-                cur_dir_stack_.push_back(parent);
+            std::filesystem::path sp(opts.source_name);
+            if (std::filesystem::exists(sp, ec)) {
+                auto parent = sp.parent_path();
+                cur_dir_stack_.push_back(parent.empty() ? std::filesystem::path(".") : parent);
             }
         }
     }
@@ -1423,7 +1421,8 @@ private:
             inc_lines.push_back(l);
         }
 
-        cur_dir_stack_.push_back(found.parent_path());
+        auto inc_parent = found.parent_path();
+        cur_dir_stack_.push_back(inc_parent.empty() ? std::filesystem::path(".") : inc_parent);
         ++include_depth_;
         process_lines(inc_lines, depth);
         --include_depth_;
@@ -1472,7 +1471,7 @@ private:
             // Handle C-style `#if/#ifdef/#ifndef/#elif/#else/#endif/#define/#undef` across ALL dialects
             if (!t.empty() && t.front() == '#') {
                 std::string cleaned = strip_pp_comment(t.substr(1), dialect_);
-                auto sp = cleaned.find_first_of(" \t");
+                auto sp = cleaned.find_first_of(" \t\"<");
                 std::string_view dir = (sp == std::string_view::npos) ? std::string_view(cleaned)
                                                                       : std::string_view(cleaned).substr(0, sp);
                 std::string_view arg = (sp == std::string_view::npos) ? std::string_view{}

@@ -40,7 +40,7 @@ void print_usage() {
         "                      nasm | yasm | masm | ml64 | uasm | armasm64 (default: auto)\n"
         "  --abi <abi>         Emitted function ABI: sysv64 | win64 | aapcs64 | apple_arm64 | win_arm64\n"
         "  --target <triple>   Infer ABI from target triple (e.g. x86_64-windows, aarch64-macos)\n"
-        "  -I <dir>            Add include search directory for #include/.include/%%include/INCLUDE\n"
+        "  -I, --include <dir> Add include search directory for #include/.include/%%include/INCLUDE\n"
         "  -D NAME[=VAL]       Define a preprocessor macro/constant (repeatable)\n"
         "  -U NAME             Undefine a built-in or defined macro (repeatable)\n"
         "  -E                  Preprocess only (expand macros/includes/conditionals, do not translate)\n"
@@ -64,9 +64,13 @@ bool read_stdin_all(std::string& out) {
 
 bool read_file_fast(const std::string& path, std::string& out) {
     if (path == "-") return read_stdin_all(out);
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) return false;
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     auto sz = ifs.tellg();
+    constexpr std::streamoff kMaxInputBytes = static_cast<std::streamoff>(256ull * 1024ull * 1024ull);
+    if (sz != std::streampos(-1) && static_cast<std::streamoff>(sz) > kMaxInputBytes) return false;
     if (sz > 0) {
         out.resize(static_cast<std::size_t>(sz));
         ifs.seekg(0, std::ios::beg);
@@ -74,14 +78,6 @@ bool read_file_fast(const std::string& path, std::string& out) {
         out.resize(static_cast<std::size_t>(ifs.gcount()));
         return !ifs.bad();
     }
-    if (sz < 0) {
-        ifs.clear();
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        out = std::move(ss).str();
-        return !ifs.bad();
-    }
-    // Pseudo-files (e.g. /proc/...) may report tellg() == 0; fall back to stream read
     ifs.clear();
     ifs.seekg(0, std::ios::beg);
     std::ostringstream ss;
@@ -276,24 +272,32 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "asm2aw: invalid or missing argument for -D\n");
                 return 1;
             }
+            const std::string& dname = opts.defines.back().first;
+            std::erase(opts.undefines, dname);
         } else if (arg.size() > 2 && arg.starts_with("-D")) {
             if (!parse_define_arg(arg.substr(2), opts.defines)) {
                 std::fprintf(stderr, "asm2aw: invalid argument for -D: '%s'\n", argv[i]);
                 return 1;
             }
+            const std::string& dname = opts.defines.back().first;
+            std::erase(opts.undefines, dname);
         } else if (arg == "-U") {
             if (i + 1 >= argc || !is_valid_macro_ident(argv[++i])) {
                 std::fprintf(stderr, "asm2aw: invalid or missing argument for -U\n");
                 return 1;
             }
-            opts.undefines.emplace_back(argv[i]);
+            std::string sym(argv[i]);
+            std::erase_if(opts.defines, [&](const auto& kv) { return kv.first == sym; });
+            opts.undefines.push_back(std::move(sym));
         } else if (arg.size() > 2 && arg.starts_with("-U")) {
-            std::string_view sym = arg.substr(2);
-            if (!is_valid_macro_ident(sym)) {
+            std::string_view sym_sv = arg.substr(2);
+            if (!is_valid_macro_ident(sym_sv)) {
                 std::fprintf(stderr, "asm2aw: invalid argument for -U: '%s'\n", argv[i]);
                 return 1;
             }
-            opts.undefines.emplace_back(sym);
+            std::string sym(sym_sv);
+            std::erase_if(opts.defines, [&](const auto& kv) { return kv.first == sym; });
+            opts.undefines.push_back(std::move(sym));
         } else if (arg == "-E") {
             preprocess_only = true;
         } else if (arg == "-o" || arg == "--output" || arg.starts_with("--output=")) {
@@ -346,6 +350,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (preprocess_only && !out_dir.empty()) {
+        std::fprintf(stderr, "asm2aw: cannot specify both -E and --out-dir\n");
+        return 1;
+    }
+
     // Preprocess-only mode (`-E`)
     if (preprocess_only) {
         std::string combined;
@@ -354,6 +363,14 @@ int main(int argc, char** argv) {
             if (!read_file_fast(path, buf)) {
                 std::fprintf(stderr, "asm2aw: cannot read '%s'\n", path.c_str());
                 return 1;
+            }
+            if (verbose && !quiet) {
+                aw::asm2aw::Dialect d =
+                    (opts.dialect == aw::asm2aw::Dialect::Auto) ? aw::asm2aw::detect_dialect(buf) : opts.dialect;
+                std::fprintf(stderr, "[asm2aw] input '%s' -> dialect: %.*s\n",
+                             path.c_str(),
+                             static_cast<int>(aw::asm2aw::dialect_name(d).size()),
+                             aw::asm2aw::dialect_name(d).data());
             }
             opts.source_name = path;
             aw::asm2aw::Dialect d =
@@ -365,6 +382,10 @@ int main(int argc, char** argv) {
                              aw::asm2aw::dialect_name(d).data());
             }
             auto pp = aw::asm2aw::preprocess_source(buf, d, opts);
+            if (pp.truncated && !quiet) {
+                std::fprintf(stderr, "asm2aw: warning: preprocessing output truncated at safety cap for '%s'\n",
+                             path.c_str());
+            }
             combined.append(pp.text);
             if (!combined.empty() && combined.back() != '\n') combined.push_back('\n');
         }
@@ -394,6 +415,14 @@ int main(int argc, char** argv) {
             if (!read_file_fast(path, buf)) {
                 std::fprintf(stderr, "asm2aw: cannot read '%s'\n", path.c_str());
                 return 1;
+            }
+            if (verbose && !quiet) {
+                aw::asm2aw::Dialect d =
+                    (opts.dialect == aw::asm2aw::Dialect::Auto) ? aw::asm2aw::detect_dialect(buf) : opts.dialect;
+                std::fprintf(stderr, "[asm2aw] input '%s' -> dialect: %.*s\n",
+                             path.c_str(),
+                             static_cast<int>(aw::asm2aw::dialect_name(d).size()),
+                             aw::asm2aw::dialect_name(d).data());
             }
             opts.source_name = path;
             auto res = aw::asm2aw::translate(buf, opts);

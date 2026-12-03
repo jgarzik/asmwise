@@ -70,7 +70,7 @@ void print_usage() {
         "  -I, --include <dir>   Add module / preprocessor include search directory\n"
         "  -x, --dialect <d>     Force assembly input dialect via asm2aw (auto|gas-att|gas-intel|\n"
         "                        gas-aarch64|nasm|masm|armasm64); auto-enabled for .s/.S/.asm/.nasm\n"
-        "  -msyntax=<s|i>        GAS syntax hint: att | intel\n"
+        "  -msyntax=<att|intel>  GAS syntax hint: att | intel\n"
         "  --defsym SYM=VAL      Define preprocessor symbol/constant (GNU as compatibility)\n"
         "  -DNAME[=VAL], -UNAME  Define / undefine preprocessor macro for translated inputs\n"
         "  -O1, --optimize       Enable opt-in safe optimizer passes (-O0 disables)\n"
@@ -100,9 +100,13 @@ bool read_path_or_stdin(const std::string& path, std::string& out) {
         out = std::move(ss).str();
         return !std::cin.bad();
     }
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) return false;
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     auto sz = ifs.tellg();
+    constexpr std::streamoff kMaxInputBytes = static_cast<std::streamoff>(256ull * 1024ull * 1024ull);
+    if (sz != std::streampos(-1) && static_cast<std::streamoff>(sz) > kMaxInputBytes) return false;
     if (sz > 0) {
         out.resize(static_cast<std::size_t>(sz));
         ifs.seekg(0, std::ios::beg);
@@ -126,33 +130,91 @@ bool has_foreign_asm_ext(const std::string& path) noexcept {
     return ext == ".s" || ext == ".asm" || ext == ".nasm" || ext == ".yasm";
 }
 
+bool has_aw_ext(const std::string& path) noexcept {
+    if (path == "-") return false;
+    auto dot = path.rfind('.');
+    if (dot == std::string::npos) return false;
+    return asm2aw::to_lower_ascii(std::string_view(path).substr(dot)) == ".aw";
+}
+
 bool looks_like_aw_source(std::string_view src) noexcept {
     std::string_view head = src.substr(0, std::min<std::size_t>(src.size(), 4096));
     std::size_t pos = 0;
+    bool in_blk = false;
     while (pos < head.size()) {
         std::size_t nl = head.find('\n', pos);
         std::string_view line = (nl == std::string_view::npos) ? head.substr(pos) : head.substr(pos, nl - pos);
         pos = (nl == std::string_view::npos) ? head.size() : nl + 1;
         line = asm2aw::trim_ws(line);
-        if (line.empty() || line.starts_with("//")) continue;
-        if (line.starts_with("fn ") || line.starts_with("pub fn ") || line.starts_with("extern fn ") ||
-            line.starts_with("struct ") || line.starts_with("pub struct ") ||
-            line.starts_with("static ") || line.starts_with("pub static ") ||
-            line.starts_with("const ") || line.starts_with("macro ") ||
-            line.starts_with("import ") || line.starts_with("module ")) {
-            return true;
+        if (line.empty()) continue;
+        if (in_blk) {
+            if (auto end = line.find("*/"); end != std::string_view::npos) {
+                in_blk = false;
+                line = asm2aw::trim_ws(line.substr(end + 2));
+                if (line.empty()) continue;
+            } else {
+                continue;
+            }
         }
-        return false;
+        if (line.starts_with("/*")) {
+            if (auto end = line.find("*/", 2); end != std::string_view::npos) {
+                line = asm2aw::trim_ws(line.substr(end + 2));
+                if (line.empty()) continue;
+            } else {
+                in_blk = true;
+                continue;
+            }
+        }
+        if (line.starts_with("//") || line.starts_with(";")) continue;
+
+        auto sp = line.find_first_of(" \t");
+        std::string_view w0 = (sp == std::string_view::npos) ? line : line.substr(0, sp);
+        std::string_view rest = (sp == std::string_view::npos) ? std::string_view{} : asm2aw::trim_ws(line.substr(sp + 1));
+        if (w0 == "pub") {
+            auto sp2 = rest.find_first_of(" \t");
+            std::string_view w1 = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
+            return w1 == "fn" || w1 == "struct" || w1 == "union" || w1 == "enum" ||
+                   w1 == "bitstruct" || w1 == "static" || w1 == "const" || w1 == "macro" ||
+                   w1 == "context" || w1 == "handler";
+        }
+        if (w0 == "extern") {
+            return rest.starts_with("fn ") || rest.starts_with("fn\t");
+        }
+        if (w0 == "import") {
+            // `.aw` imports are quoted (`import "foo.aw"`); armasm64 `IMPORT sym` is unquoted
+            return !rest.empty() && rest.front() == '"';
+        }
+        if (w0 == "macro") {
+            // `.aw` macros have `macro name(...)`; armasm64 `MACRO` has no params on the header line
+            return rest.find('(') != std::string_view::npos;
+        }
+        return w0 == "fn" || w0 == "struct" || w0 == "union" || w0 == "enum" ||
+               w0 == "bitstruct" || w0 == "static" || w0 == "const" || w0 == "context" ||
+               w0 == "handler" || w0 == "static_assert" || w0 == "comptime" || w0 == "module";
     }
     return true;
 }
 
-bool parse_def_pair(std::string_view def, std::vector<std::pair<std::string, std::string>>& out) {
+bool is_valid_macro_ident(std::string_view name) noexcept {
+    if (name.empty()) return false;
+    auto is_start = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    };
+    if (!is_start(name.front())) return false;
+    for (char c : name) {
+        if (!is_start(c) && !(c >= '0' && c <= '9')) return false;
+    }
+    return true;
+}
+
+bool parse_def_pair(std::string_view def, std::vector<std::pair<std::string, std::string>>& out,
+                    std::vector<std::string>& undefines) {
     if (def.empty()) return false;
     auto eq = def.find('=');
     std::string name = (eq == std::string_view::npos) ? std::string(def) : std::string(def.substr(0, eq));
     std::string val = (eq == std::string_view::npos) ? std::string("1") : std::string(def.substr(eq + 1));
-    if (name.empty()) return false;
+    if (!is_valid_macro_ident(name)) return false;
+    std::erase(undefines, name);
     out.emplace_back(std::move(name), std::move(val));
     return true;
 }
@@ -165,6 +227,7 @@ bool is_benign_as_compat_flag(std::string_view arg) noexcept {
            arg.starts_with("--hash-size=") || arg.starts_with("--size-check=") ||
            arg.starts_with("--elf-stt-common=") ||
            arg.starts_with("--generate-missing-build-notes=") ||
+           arg.starts_with("--MD=") || arg.starts_with("-MD=") ||
            arg == "--gsframe" || arg == "--no-gsframe" ||
            arg == "--statistics" || arg == "--traditional-format" ||
            arg == "-Qy" || arg == "-Qn" || arg == "-Q" ||
@@ -179,7 +242,8 @@ bool is_benign_as_compat_flag(std::string_view arg) noexcept {
            arg.starts_with("-mrelax-relocations=") || arg.starts_with("-mmacosx-version-min=") ||
            arg == "-a" || arg.starts_with("-al") || arg.starts_with("-ad") ||
            arg.starts_with("-as") || arg.starts_with("-ah") || arg.starts_with("-an") ||
-           arg.starts_with("-ac") || arg.starts_with("-ag");
+           arg.starts_with("-ac") || arg.starts_with("-ag") || arg.starts_with("-am") ||
+           arg.starts_with("-a=");
 }
 
 std::string bytes_to_hex(std::span<const uint8_t> bytes) {
@@ -473,31 +537,44 @@ int run_cli(int argc, char** argv) {
             opts.force_translate = true;
         } else if (arg == "--defsym" || arg.starts_with("--defsym=")) {
             std::string_view val;
-            if (!consume_opt_val(i, arg, "--defsym=", val) || !parse_def_pair(val, opts.defines)) {
+            if (!consume_opt_val(i, arg, "--defsym=", val) ||
+                !parse_def_pair(val, opts.defines, opts.undefines)) {
                 std::fprintf(stderr, "error: invalid or missing argument for --defsym\n");
                 return 2;
             }
         } else if (arg.size() > 2 && arg.starts_with("-D")) {
-            if (!parse_def_pair(arg.substr(2), opts.defines)) {
+            if (!parse_def_pair(arg.substr(2), opts.defines, opts.undefines)) {
                 std::fprintf(stderr, "error: invalid argument for -D\n");
                 return 2;
             }
         } else if (arg == "-D") {
-            // In GNU `as`, bare `-D` is a no-op debug flag; if followed by `NAME=VAL`, treat as define
-            if (i + 1 < argc && std::string_view(argv[i + 1]).find('=') != std::string_view::npos) {
-                if (!parse_def_pair(argv[++i], opts.defines)) {
-                    std::fprintf(stderr, "error: invalid argument for -D\n");
-                    return 2;
+            // In GNU `as`, bare `-D` is a no-op debug flag; only consume next arg if it's a valid `IDENT=VAL`
+            // (never steal a subsequent option like `-march=x86-64` or `--target=...`!).
+            if (i + 1 < argc) {
+                std::string_view next = argv[i + 1];
+                auto eq = next.find('=');
+                if (!next.starts_with("-") && eq != std::string_view::npos &&
+                    is_valid_macro_ident(next.substr(0, eq))) {
+                    (void)parse_def_pair(argv[++i], opts.defines, opts.undefines);
                 }
             }
         } else if (arg == "-U") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "error: missing argument for -U\n");
+            if (i + 1 >= argc || !is_valid_macro_ident(argv[++i])) {
+                std::fprintf(stderr, "error: invalid or missing argument for -U\n");
                 return 2;
             }
-            opts.undefines.emplace_back(argv[++i]);
+            std::string sym(argv[i]);
+            std::erase_if(opts.defines, [&](const auto& kv) { return kv.first == sym; });
+            opts.undefines.push_back(std::move(sym));
         } else if (arg.size() > 2 && arg.starts_with("-U")) {
-            opts.undefines.emplace_back(arg.substr(2));
+            std::string_view sym_sv = arg.substr(2);
+            if (!is_valid_macro_ident(sym_sv)) {
+                std::fprintf(stderr, "error: invalid argument for -U\n");
+                return 2;
+            }
+            std::string sym(sym_sv);
+            std::erase_if(opts.defines, [&](const auto& kv) { return kv.first == sym; });
+            opts.undefines.push_back(std::move(sym));
         } else if (arg == "-O" || arg == "-O1" || arg == "-O2" || arg == "--optimize") {
             opts.optimize = true;
         } else if (arg == "-O0") {
@@ -516,6 +593,8 @@ int run_cli(int argc, char** argv) {
             opts.suppress_warnings = false;
         } else if (arg == "--fatal-warnings") {
             opts.fatal_warnings = true;
+        } else if (arg == "--no-fatal-warnings") {
+            opts.fatal_warnings = false;
         } else if (arg == "--check") {
             opts.check_only = true;
         } else if (arg == "--check-syntax") {
@@ -539,8 +618,12 @@ int run_cli(int argc, char** argv) {
             opts.encode_hex_line = true;
             opts.encode_line = std::string(val);
         } else if (arg == "-MD" || arg == "--MD" || arg == "-macos_version_min") {
-            // Accept and consume 1 argument for GNU/macOS `as` compatibility
-            if (i + 1 < argc) ++i;
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "error: missing argument for %.*s\n",
+                             static_cast<int>(arg.size()), arg.data());
+                return 2;
+            }
+            ++i;
         } else if (is_benign_as_compat_flag(arg)) {
             // Accepted for drop-in GNU/macOS `as` compatibility
         } else if (!arg.empty() && arg[0] == '-') {
@@ -563,7 +646,8 @@ int run_cli(int argc, char** argv) {
             return 0;
         }
         std::fprintf(stderr, "%s\n", kAsmwiseVersion);
-        if (opts.input_paths.empty() && !opts.encode_hex_line) {
+        if (opts.input_paths.empty() && !opts.encode_hex_line && opts.output_path.empty() &&
+            stdin_is_tty()) {
             return 0;
         }
     }
@@ -586,13 +670,22 @@ int run_cli(int argc, char** argv) {
 
     // Decide whether inputs should be transparently translated via `asm2aw`
     bool translate_via_asm2aw = opts.force_translate;
-    if (!translate_via_asm2aw) {
-        for (const auto& p : opts.input_paths) {
-            if (has_foreign_asm_ext(p)) {
-                translate_via_asm2aw = true;
-                break;
-            }
-        }
+    bool any_aw = false;
+    bool any_foreign = false;
+    for (const auto& p : opts.input_paths) {
+        if (has_aw_ext(p)) any_aw = true;
+        if (has_foreign_asm_ext(p)) any_foreign = true;
+    }
+    if (any_aw && any_foreign && !opts.force_translate) {
+        std::fprintf(stderr, "error: cannot mix .aw and foreign assembly inputs in a single invocation\n");
+        return 2;
+    }
+    if (!translate_via_asm2aw && any_foreign) {
+        translate_via_asm2aw = true;
+    }
+    if (!translate_via_asm2aw && opts.input_paths.size() > 1) {
+        std::fprintf(stderr, "error: multiple .aw input files are not supported (use `import` statements)\n");
+        return 2;
     }
 
     std::string stdin_buf;
@@ -639,9 +732,19 @@ int run_cli(int argc, char** argv) {
         if (opts.target_explicit) {
             topts.abi = opts.target.default_abi;
             topts.abi_explicit = true;
+            // When user explicitly selected AArch64 (`-arch arm64` / `--target aarch64-*`)
+            // and did not force a dialect, hint GAS AArch64 if auto-detect falls back to x86-64.
+            if (topts.dialect == asm2aw::Dialect::Auto && opts.target.arch == gen::ArchKind::AArch64 &&
+                !raw_views.empty()) {
+                asm2aw::Dialect det = asm2aw::detect_dialect(raw_views[0]);
+                if (det != asm2aw::Dialect::ArmAsm64) {
+                    topts.dialect = asm2aw::Dialect::GasAArch64;
+                }
+            }
         }
 
-        // If target wasn't explicitly specified, infer target arch from first input dialect
+        // If target wasn't explicitly specified, infer target arch/ABI from first input dialect
+        // (handles BOTH x86-64 on ARM64 hosts and AArch64 on x86-64 hosts!).
         if (!opts.target_explicit && !raw_views.empty()) {
             asm2aw::Dialect det =
                 (topts.dialect == asm2aw::Dialect::Auto) ? asm2aw::detect_dialect(raw_views[0]) : topts.dialect;
@@ -652,14 +755,21 @@ int run_cli(int argc, char** argv) {
                     opts.target.format = obj::ObjectFormat::COFF64;
                     opts.target.default_abi = gen::AbiKind::win_arm64;
                 } else {
-                    opts.target.default_abi = (opts.target.os == "macos") ? gen::AbiKind::apple_arm64
-                                                                          : gen::AbiKind::aapcs64;
+                    opts.target.default_abi =
+                        (opts.target.os == "macos")
+                            ? gen::AbiKind::apple_arm64
+                            : ((opts.target.os == "windows") ? gen::AbiKind::win_arm64
+                                                             : gen::AbiKind::aapcs64);
                 }
             } else if (det == asm2aw::Dialect::MasmX86_64) {
                 opts.target.arch = gen::ArchKind::X86_64;
                 opts.target.os = "windows";
                 opts.target.format = obj::ObjectFormat::COFF64;
                 opts.target.default_abi = gen::AbiKind::win64;
+            } else {
+                opts.target.arch = gen::ArchKind::X86_64;
+                opts.target.default_abi =
+                    (opts.target.os == "windows") ? gen::AbiKind::win64 : gen::AbiKind::sysv64;
             }
         }
 
@@ -759,14 +869,11 @@ int run_cli(int argc, char** argv) {
             std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
             return 1;
         }
-        if (diag.warning_count() > 0) {
+        if (diag.warning_count() > 0 && !opts.suppress_warnings) {
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
             if (opts.fatal_warnings) {
-                std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
                 std::fprintf(stderr, "error: warnings treated as fatal (--fatal-warnings)\n");
                 return 1;
-            }
-            if (!opts.suppress_warnings) {
-                std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
             }
         }
 
