@@ -121,6 +121,7 @@ struct AsmDataItem {
     uint32_t align = 1;
     bool is_global = false;
     bool is_mut = false;
+    bool truncated = false;      // true if non-zero data exceeded literal buffer cap (emit { ..zero })
 };
 
 struct AsmModule {

@@ -71,6 +71,16 @@ bool parse_define_arg(std::string_view def, std::vector<std::pair<std::string, s
         val = std::string(def.substr(eq + 1));
     }
     if (name.empty()) return false;
+    auto is_id_start = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    };
+    auto is_id_cont = [&](char c) {
+        return is_id_start(c) || (c >= '0' && c <= '9');
+    };
+    if (!is_id_start(name.front())) return false;
+    for (char c : name) {
+        if (!is_id_cont(c)) return false;
+    }
     out.emplace_back(std::move(name), std::move(val));
     return true;
 }
@@ -103,9 +113,16 @@ int main(int argc, char** argv) {
     bool show_stats = false;
     std::vector<std::string> inputs;
 
+    bool after_dashdash = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
-        if (arg == "-h" || arg == "--help") {
+        if (after_dashdash) {
+            inputs.emplace_back(arg);
+            continue;
+        }
+        if (arg == "--") {
+            after_dashdash = true;
+        } else if (arg == "-h" || arg == "--help") {
             print_usage();
             return 0;
         } else if (arg == "--dialect") {
@@ -211,8 +228,9 @@ int main(int argc, char** argv) {
             }
 
             std::filesystem::path dst = std::filesystem::path(out_dir) / (unique_stem + ".aw");
-            if (!write_file_fast(dst.string(), res.aw_source)) {
-                std::fprintf(stderr, "asm2aw: cannot write '%s'\n", dst.c_str());
+            std::string dst_str = dst.string();
+            if (!write_file_fast(dst_str, res.aw_source)) {
+                std::fprintf(stderr, "asm2aw: cannot write '%s'\n", dst_str.c_str());
                 return 1;
             }
 

@@ -10,6 +10,7 @@
 #include "x86_64_regs.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <charconv>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,8 +30,67 @@ void append_u64(std::string& dst, uint64_t v) {
 }
 
 void append_le_uint(std::vector<uint8_t>& out, uint64_t val, std::size_t width_bytes) {
+    assert(width_bytes <= 8);
+    if (width_bytes > 8) width_bytes = 8;
     for (std::size_t i = 0; i < width_bytes; ++i) {
         out.push_back(static_cast<uint8_t>((val >> (i * 8u)) & 0xFFu));
+    }
+}
+
+void append_data_zeros(AsmDataItem& di, uint64_t count) noexcept {
+    if (count == 0) return;
+    uint64_t used = static_cast<uint64_t>(di.bytes.size());
+    uint64_t cap = (used >= kMaxDataTotalBytes) ? 0u : (kMaxDataTotalBytes - used);
+    if (di.zero_bytes >= cap) {
+        di.zero_bytes = cap;
+    } else if (count > cap - di.zero_bytes) {
+        di.zero_bytes = cap;
+    } else {
+        di.zero_bytes += count;
+    }
+}
+
+bool flush_data_zeros(AsmDataItem& di) {
+    if (di.truncated) return false;
+    if (di.zero_bytes == 0) return true;
+    if (di.zero_bytes <= kMaxDataLiteralBytes &&
+        di.bytes.size() <= kMaxDataLiteralBytes - static_cast<std::size_t>(di.zero_bytes)) {
+        di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(di.zero_bytes), 0u);
+        di.zero_bytes = 0;
+        return true;
+    }
+    di.truncated = true;
+    return false;
+}
+
+void append_data_bytes(AsmDataItem& di, std::span<const uint8_t> data) {
+    if (data.empty()) return;
+    if (!flush_data_zeros(di) ||
+        data.size() > kMaxDataLiteralBytes - di.bytes.size()) {
+        di.truncated = true;
+        append_data_zeros(di, static_cast<uint64_t>(data.size()));
+        return;
+    }
+    di.bytes.insert(di.bytes.end(), data.begin(), data.end());
+}
+
+void append_data_le_uint(AsmDataItem& di, uint64_t val, std::size_t width_bytes) {
+    if (width_bytes == 0) return;
+    if (val == 0 && di.bytes.empty()) {
+        append_data_zeros(di, static_cast<uint64_t>(width_bytes));
+        return;
+    }
+    if (!flush_data_zeros(di) ||
+        width_bytes > kMaxDataLiteralBytes - di.bytes.size()) {
+        di.truncated = true;
+        append_data_zeros(di, static_cast<uint64_t>(width_bytes));
+        return;
+    }
+    if (width_bytes <= 8) {
+        append_le_uint(di.bytes, val, width_bytes);
+    } else {
+        append_le_uint(di.bytes, val, 8);
+        di.bytes.insert(di.bytes.end(), width_bytes - 8, 0u);
     }
 }
 
@@ -98,16 +158,16 @@ bool handle_gas_data_directive(std::string_view dir_lower, std::string_view arg,
     auto split_csv = [](std::string_view s) {
         std::vector<std::string_view> out;
         int paren = 0;
-        bool in_str = false;
+        char quote = 0;
         std::size_t st = 0;
         for (std::size_t i = 0; i < s.size(); ++i) {
             char c = s[i];
-            if (in_str) {
+            if (quote != 0) {
                 if (c == '\\' && i + 1 < s.size()) ++i;
-                else if (c == '"') in_str = false;
+                else if (c == quote) quote = 0;
                 continue;
             }
-            if (c == '"') in_str = true;
+            if (c == '"' || c == '\'') quote = c;
             else if (c == '(') ++paren;
             else if (c == ')') { if (paren > 0) --paren; }
             else if (c == ',' && paren == 0) {
@@ -155,16 +215,6 @@ bool handle_gas_data_directive(std::string_view dir_lower, std::string_view arg,
 
     if (cur_data_idx >= mod.data_items.size()) return false;
     AsmDataItem& di = mod.data_items[cur_data_idx];
-    constexpr std::size_t kMaxDataBuf = 65536;
-
-    auto flush_pending_zeros = [&]() {
-        if (di.zero_bytes > 0) {
-            if (di.bytes.size() + di.zero_bytes <= kMaxDataBuf) {
-                di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(di.zero_bytes), 0u);
-                di.zero_bytes = 0;
-            }
-        }
-    };
 
     std::size_t int_w = 0;
     if (dir_lower == ".byte") int_w = 1;
@@ -177,34 +227,19 @@ bool handle_gas_data_directive(std::string_view dir_lower, std::string_view arg,
         for (auto p : parts) {
             int64_t iv = 0;
             bool ok = parse_int_literal(p, iv) || eval_const_expr(p, consts, ExprSyntax::Gas, iv);
-            if (ok && iv == 0 && di.bytes.empty()) {
-                di.zero_bytes += int_w;
-            } else {
-                flush_pending_zeros();
-                if (di.bytes.size() + int_w <= kMaxDataBuf) {
-                    append_le_uint(di.bytes, ok ? static_cast<uint64_t>(iv) : 0u, int_w);
-                } else {
-                    di.zero_bytes += int_w;
-                }
-            }
+            append_data_le_uint(di, ok ? static_cast<uint64_t>(iv) : 0u, int_w);
         }
         return true;
     }
 
     if (dir_lower == ".ascii" || dir_lower == ".asciz" || dir_lower == ".string") {
         auto parts = split_csv(arg);
+        std::vector<uint8_t> tmp;
         for (auto p : parts) {
-            flush_pending_zeros();
-            if (di.bytes.size() < kMaxDataBuf) {
-                std::size_t before = di.bytes.size();
-                if (parse_quoted_bytes(p, di.bytes)) {
-                    if (dir_lower != ".ascii") di.bytes.push_back(0u);
-                    if (di.bytes.size() > kMaxDataBuf) {
-                        uint64_t extra = static_cast<uint64_t>(di.bytes.size() - before);
-                        di.bytes.resize(before);
-                        di.zero_bytes += extra;
-                    }
-                }
+            tmp.clear();
+            if (parse_quoted_bytes(p, tmp)) {
+                if (dir_lower != ".ascii") tmp.push_back(0u);
+                append_data_bytes(di, tmp);
             }
         }
         return true;
@@ -217,16 +252,16 @@ bool handle_gas_data_directive(std::string_view dir_lower, std::string_view arg,
             int64_t fill = 0;
             if (eval_const_expr(parts[0], consts, ExprSyntax::Gas, count) && count > 0) {
                 if (parts.size() >= 2) (void)eval_const_expr(parts[1], consts, ExprSyntax::Gas, fill);
+                uint64_t ucnt = static_cast<uint64_t>(count);
                 if (fill == 0) {
-                    di.zero_bytes += static_cast<uint64_t>(count);
+                    append_data_zeros(di, ucnt);
+                } else if (flush_data_zeros(di) &&
+                           ucnt <= kMaxDataLiteralBytes - di.bytes.size()) {
+                    di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(ucnt),
+                                    static_cast<uint8_t>(fill & 0xFF));
                 } else {
-                    flush_pending_zeros();
-                    if (di.bytes.size() + static_cast<std::size_t>(count) <= kMaxDataBuf) {
-                        di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(count),
-                                        static_cast<uint8_t>(fill & 0xFF));
-                    } else {
-                        di.zero_bytes += static_cast<uint64_t>(count);
-                    }
+                    di.truncated = true;
+                    append_data_zeros(di, ucnt);
                 }
             }
         }
@@ -241,19 +276,19 @@ bool handle_gas_data_directive(std::string_view dir_lower, std::string_view arg,
                 if (parts.size() >= 2) (void)eval_const_expr(parts[1], consts, ExprSyntax::Gas, sz);
                 if (parts.size() >= 3) (void)eval_const_expr(parts[2], consts, ExprSyntax::Gas, val);
                 if (sz > 0 && sz <= 8) {
-                    uint64_t total = static_cast<uint64_t>(rep) * static_cast<uint64_t>(sz);
+                    uint64_t urep = static_cast<uint64_t>(rep);
+                    uint64_t usz = static_cast<uint64_t>(sz);
+                    uint64_t total = (urep > kMaxDataTotalBytes / usz) ? kMaxDataTotalBytes : (urep * usz);
                     if (val == 0) {
-                        di.zero_bytes += total;
-                    } else {
-                        flush_pending_zeros();
-                        if (di.bytes.size() + total <= kMaxDataBuf) {
-                            for (int64_t k = 0; k < rep; ++k) {
-                                append_le_uint(di.bytes, static_cast<uint64_t>(val),
-                                               static_cast<std::size_t>(sz));
-                            }
-                        } else {
-                            di.zero_bytes += total;
+                        append_data_zeros(di, total);
+                    } else if (flush_data_zeros(di) &&
+                               urep <= (kMaxDataLiteralBytes - di.bytes.size()) / usz) {
+                        for (uint64_t k = 0; k < urep; ++k) {
+                            append_le_uint(di.bytes, static_cast<uint64_t>(val), static_cast<std::size_t>(usz));
                         }
+                    } else {
+                        di.truncated = true;
+                        append_data_zeros(di, total);
                     }
                 }
             }
@@ -408,10 +443,7 @@ bool parse_dialect_name(std::string_view s, Dialect& out) noexcept {
 }
 
 Dialect detect_dialect(std::string_view src) noexcept {
-    if (src.find(".intel_syntax") != std::string_view::npos) {
-        return Dialect::GasIntelX86_64;
-    }
-    // Sample first ~16 KB for architecture / dialect heuristics
+    // Sample first ~16 KB line-by-line (skipping pure comment lines and checking token boundaries)
     std::string_view sample = src.substr(0, std::min<std::size_t>(src.size(), 16384));
     int att_score = 0;
     int intel_score = 0;
@@ -420,49 +452,124 @@ Dialect detect_dialect(std::string_view src) noexcept {
     int masm_score = 0;
     int armasm_score = 0;
 
-    auto count_sub = [&](std::string_view needle) {
-        int c = 0;
-        std::size_t p = 0;
-        while ((p = sample.find(needle, p)) != std::string_view::npos) {
-            ++c;
-            p += needle.size();
+    auto ieq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            char ca = a[i];
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != b[i]) return false;
         }
-        return c;
+        return true;
     };
 
-    att_score += count_sub("%rax") + count_sub("%rsp") + count_sub("%rdi") + count_sub("%rbp") +
-                 count_sub("%eax") + count_sub("%rsi") + count_sub("(%r");
-    intel_score += count_sub("QWORD PTR") + count_sub("DWORD PTR") + count_sub("qword ptr") +
-                   count_sub("dword ptr") + count_sub("OFFSET FLAT:") + count_sub("mov rax,") +
-                   count_sub("push rbp");
-    arm_score += count_sub("x29, x30") + count_sub("x0, x1") + count_sub("stp\t") + count_sub("stp ") +
-                 count_sub("ldp\t") + count_sub("ldp ") + count_sub("adrp\t") + count_sub("adrp ") +
-                 count_sub("cbz\t") + count_sub("cbz ") + count_sub("cbnz\t") + count_sub("cbnz ") +
-                 count_sub(", #") + count_sub("[sp, #");
-    nasm_score += (count_sub("default rel") + count_sub("default abs") + count_sub("DEFAULT REL") +
-                   count_sub("bits 64") + count_sub("BITS 64") + count_sub("BITS\t64") +
-                   count_sub("BITS ") + count_sub("use64") +
-                   count_sub("%macro") + count_sub("%define") + count_sub("%assign") +
-                   count_sub("%include") + count_sub("%ifdef") + count_sub("%endif") +
-                   count_sub("wrt ..") + count_sub("[rel ") +
-                   count_sub("section .text") + count_sub("SECTION .text") + count_sub("SECTION ") +
-                   count_sub("section .rodata") + count_sub("section .data") + count_sub("section .bss") +
-                   count_sub("resb ") + count_sub("resq ")) * 3 +
-                  count_sub("global ") + count_sub("GLOBAL ") + count_sub("times ");
-    masm_score += (count_sub(" PROC") + count_sub("\tPROC") +
-                   count_sub(" ENDP") + count_sub("\tENDP") +
-                   count_sub(" SEGMENT") + count_sub("\tSEGMENT") + count_sub(" ENDS") +
-                   count_sub(".CODE") + count_sub(".code") + count_sub(".ENDPROLOG") +
-                   count_sub("EXTRN ") + count_sub("extrn ") + count_sub("TEXTEQU") +
-                   count_sub("DUP (") + count_sub("dup (") + count_sub("DUP(") + count_sub("dup(") +
-                   count_sub("INCLUDELIB") + count_sub("PUBLIC ") + count_sub("\npublic ")) * 3;
-    armasm_score += (count_sub("AREA ") + count_sub("AREA\t") + count_sub("LEAF_ENTRY") +
-                     count_sub("NESTED_ENTRY") + count_sub("LEAF_END") + count_sub("NESTED_END") +
-                     count_sub("PROLOG_END") + count_sub("EXPORT ") + count_sub("IMPORT ") +
-                     count_sub("DCB ") + count_sub("DCD ") + count_sub("DCQ ") +
-                     count_sub("MEND") + count_sub("LTORG") + count_sub("|.")) * 4;
+    std::size_t pos = 0;
+    bool in_blk = false;
+    while (pos < sample.size()) {
+        std::size_t nl = sample.find('\n', pos);
+        std::string_view line =
+            (nl == std::string_view::npos) ? sample.substr(pos) : sample.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? sample.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        line = trim_ws(line);
+        if (line.empty()) continue;
 
-    if (armasm_score >= 4 && (arm_score > 0 || armasm_score > masm_score)) {
+        if (in_blk) {
+            if (auto end = line.find("*/"); end != std::string_view::npos) {
+                in_blk = false;
+                line = trim_ws(line.substr(end + 2));
+                if (line.empty()) continue;
+            } else {
+                continue;
+            }
+        }
+        if (line.starts_with("/*")) {
+            if (auto end = line.find("*/", 2); end != std::string_view::npos) {
+                line = trim_ws(line.substr(end + 2));
+                if (line.empty()) continue;
+            } else {
+                in_blk = true;
+                continue;
+            }
+        }
+        if (line.starts_with("//") || line.starts_with(";")) continue;
+
+        // Strip trailing `//` and `;` for non-GAS-separator heuristics on this line
+        std::string_view code = line;
+        if (auto sl = code.find("//"); sl != std::string_view::npos) code = trim_ws(code.substr(0, sl));
+        if (auto sc = code.find(';'); sc != std::string_view::npos && !code.starts_with(".def")) {
+            code = trim_ws(code.substr(0, sc));
+        }
+        if (code.empty()) continue;
+
+        std::size_t sp1 = code.find_first_of(" \t");
+        std::string_view w0 = (sp1 == std::string_view::npos) ? code : code.substr(0, sp1);
+        std::string_view rest1 = (sp1 == std::string_view::npos) ? std::string_view{} : trim_ws(code.substr(sp1 + 1));
+        std::size_t sp2 = rest1.find_first_of(" \t");
+        std::string_view w1 = (sp2 == std::string_view::npos) ? rest1 : rest1.substr(0, sp2);
+
+        if (ieq(w0, ".intel_syntax")) return Dialect::GasIntelX86_64;
+
+        // Line-level directive keywords (token-exact, never confused by `.section` vs `section`)
+        if (ieq(w0, "default") && (ieq(w1, "rel") || ieq(w1, "abs"))) nasm_score += 5;
+        else if (ieq(w0, "bits") && (w1 == "64" || w1 == "32")) nasm_score += 5;
+        else if (ieq(w0, "use64") || ieq(w0, "%macro") || ieq(w0, "%imacro") ||
+                 ieq(w0, "%define") || ieq(w0, "%idefine") || ieq(w0, "%assign") ||
+                 ieq(w0, "%include") || ieq(w0, "%ifdef") || ieq(w0, "%ifndef") ||
+                 ieq(w0, "%endif") || ieq(w0, "%rep")) nasm_score += 5;
+        else if (ieq(w0, "section") || ieq(w0, "global")) nasm_score += 3;
+        else if (ieq(w0, "times") || ieq(w0, "resb") || ieq(w0, "resq") ||
+                 ieq(w1, "resb") || ieq(w1, "resq")) nasm_score += 3;
+
+        if (ieq(w0, ".code") || ieq(w0, ".data?") || ieq(w0, ".endprolog") ||
+            ieq(w0, "extrn") || ieq(w0, "includelib") || ieq(w0, "public") ||
+            ieq(w1, "segment") || ieq(w1, "ends") || ieq(w1, "textequ")) {
+            masm_score += 5;
+        }
+        if (ieq(w1, "proc") || ieq(w1, "endp") || ieq(w0, "endp")) {
+            masm_score += 3;
+        }
+
+        if (ieq(w0, "area") || ieq(w0, "leaf_entry") || ieq(w0, "nested_entry") ||
+            ieq(w0, "leaf_end") || ieq(w0, "nested_end") || ieq(w0, "prolog_end") ||
+            ieq(w0, "export") || ieq(w0, "import") || ieq(w0, "ltorg") || ieq(w0, "mend") ||
+            ieq(w0, "dcb") || ieq(w0, "dcd") || ieq(w0, "dcq") ||
+            ieq(w1, "dcb") || ieq(w1, "dcd") || ieq(w1, "dcq")) {
+            armasm_score += 5;
+        }
+        if (code.find("|.") != std::string_view::npos) armasm_score += 4;
+
+        // Instruction / operand token heuristics on this non-comment line
+        if (code.find("%rax") != std::string_view::npos || code.find("%rsp") != std::string_view::npos ||
+            code.find("%rdi") != std::string_view::npos || code.find("%rbp") != std::string_view::npos ||
+            code.find("%eax") != std::string_view::npos || code.find("%rsi") != std::string_view::npos ||
+            code.find("(%r") != std::string_view::npos) {
+            att_score += 2;
+        }
+        if (code.find("QWORD PTR") != std::string_view::npos || code.find("DWORD PTR") != std::string_view::npos ||
+            code.find("qword ptr") != std::string_view::npos || code.find("dword ptr") != std::string_view::npos ||
+            code.find("OFFSET FLAT:") != std::string_view::npos) {
+            intel_score += 2;
+        }
+        if (ieq(w0, "mov") && (rest1.starts_with("rax,") || rest1.starts_with("rbp,"))) intel_score += 1;
+        if (ieq(w0, "push") && ieq(w1, "rbp")) intel_score += 1;
+
+        if (code.find("[rel ") != std::string_view::npos || code.find("wrt ..") != std::string_view::npos) {
+            nasm_score += 4;
+        }
+        if (code.find("dup (") != std::string_view::npos || code.find("DUP (") != std::string_view::npos ||
+            code.find("dup(") != std::string_view::npos || code.find("DUP(") != std::string_view::npos) {
+            masm_score += 4;
+        }
+
+        if (ieq(w0, "stp") || ieq(w0, "ldp") || ieq(w0, "adrp") || ieq(w0, "cbz") || ieq(w0, "cbnz") ||
+            code.find("x29, x30") != std::string_view::npos || code.find("x0, x1") != std::string_view::npos ||
+            code.find(", #") != std::string_view::npos || code.find("[sp, #") != std::string_view::npos) {
+            arm_score += 2;
+        }
+    }
+
+    if (armasm_score >= 5 && armasm_score > att_score && armasm_score > intel_score &&
+        armasm_score > nasm_score && (arm_score > 0 || armasm_score > masm_score)) {
         return Dialect::ArmAsm64;
     }
     if (masm_score >= 3 && masm_score >= nasm_score && masm_score > att_score && masm_score > arm_score) {
@@ -688,7 +795,8 @@ bool validate_aarch64_inst(const AsmInst& inst, std::string_view& reason) noexce
             }
         } else if (d.fmt == EF::LDST_PAIR64) {
             const auto& m = std::get<MemOp>(inst.ops[2]);
-            if ((m.disp & 7) != 0 || !fits_signed<7>(m.disp / 8)) continue;
+            int64_t off = m.post_index ? m.post_imm : m.disp;
+            if ((off & 7) != 0 || !fits_signed<7>(off / 8)) continue;
         }
         return true;
     }
@@ -751,13 +859,15 @@ void resolve_numeric_labels(AsmFunc& fn, AsmModule& mod) {
             const auto& vec = it->second;
             std::string_view resolved{};
             if (lop->is_num_fwd) {
-                for (const auto& [idx, name] : vec) {
-                    if (idx > i) { resolved = name; break; }
-                }
+                auto ub = std::upper_bound(
+                    vec.begin(), vec.end(), i,
+                    [](std::size_t cur, const auto& entry) { return cur < entry.first; });
+                if (ub != vec.end()) resolved = ub->second;
             } else {
-                for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
-                    if (rit->first < i) { resolved = rit->second; break; }
-                }
+                auto lb = std::lower_bound(
+                    vec.begin(), vec.end(), i,
+                    [](const auto& entry, std::size_t cur) { return entry.first < cur; });
+                if (lb != vec.begin()) resolved = std::prev(lb)->second;
             }
             if (resolved.empty()) {
                 inst->supported = false;
@@ -924,7 +1034,6 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
     fn_name_map.reserve(mod.functions.size() * 2 + 16);
     used_top_names.reserve((mod.functions.size() + mod.data_items.size()) * 2 + 32);
 
-    std::string scratch;
     for (auto& fn : mod.functions) {
         std::string base = sanitize_ident(fn.name);
         std::string unique = base;
@@ -983,6 +1092,8 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
 
     auto register_data_sym = [&](std::string_view raw) -> std::string_view {
         if (auto it = data_sym_map.find(raw); it != data_sym_map.end()) return it->second;
+        // Taking the address of a defined function (e.g. `lea rax, [rip + fn]`, `OFFSET fn`, `adrp x0, fn`)
+        if (auto fit = fn_name_map.find(raw); fit != fn_name_map.end()) return fit->second;
         std::string base = sanitize_ident(raw);
         std::string s = base;
         uint32_t k = 1;
@@ -1075,13 +1186,13 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
                     if (auto it = lmap.find(lop->name); it != lmap.end()) {
                         lop->name = it->second;
                         lop->is_local = true;
+                    } else if (inst->mnemonic == "adrp" || inst->mnemonic == "adr") {
+                        lop->name = register_data_sym(lop->name);
+                        lop->is_local = false;
                     } else if (lop->is_local) {
                         op_ok = false;
                         inst->skip_reason = "unresolved local label";
                         break;
-                    } else if (inst->mnemonic == "adrp" || inst->mnemonic == "adr") {
-                        lop->name = register_data_sym(lop->name);
-                        lop->is_local = false;
                     } else {
                         lop->name = register_extern_fn(lop->name);
                         lop->is_local = false;
@@ -1142,7 +1253,9 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
         out.append(")\n");
         if (!opts.source_name.empty()) {
             out.append("// Source: ");
-            out.append(opts.source_name);
+            for (char c : opts.source_name) {
+                out.push_back((c == '\n' || c == '\r') ? ' ' : c);
+            }
             out.push_back('\n');
         }
         out.push_back('\n');
@@ -1161,9 +1274,11 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
     if (!sorted_externs.empty()) out.push_back('\n');
 
     // Emit real translated data items
-    constexpr std::size_t kMaxLiteralBytes = 65536;
     for (const auto& di : mod.data_items) {
-        uint64_t total_sz = static_cast<uint64_t>(di.bytes.size()) + di.zero_bytes;
+        uint64_t bsz = static_cast<uint64_t>(di.bytes.size());
+        uint64_t total_sz = (di.zero_bytes > kMaxDataTotalBytes - std::min(bsz, kMaxDataTotalBytes))
+                                ? kMaxDataTotalBytes
+                                : (bsz + di.zero_bytes);
         if (total_sz == 0) continue;
         ++res.stats.data_items_emitted;
         if (di.is_global) out.append("pub ");
@@ -1178,14 +1293,14 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
             out.append("\")");
         }
         out.append(" = ");
-        if (di.bytes.empty() || di.bytes.size() > kMaxLiteralBytes) {
+        if (di.truncated || di.bytes.empty() || di.bytes.size() > kMaxDataLiteralBytes) {
             out.append("{ ..zero }\n");
         } else {
             append_escaped_bytes_lit(out, di.bytes);
             out.push_back('\n');
         }
     }
-    if (!mod.data_items.empty()) out.push_back('\n');
+    if (res.stats.data_items_emitted > 0) out.push_back('\n');
 
     // Emit static symbol stubs for unresolved external data symbols (sorted for determinism)
     std::vector<std::string_view> sorted_statics(static_stubs.begin(), static_stubs.end());

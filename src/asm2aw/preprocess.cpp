@@ -15,6 +15,8 @@ constexpr uint32_t kMaxExpansionDepth = 32;
 constexpr uint32_t kMaxOutputLines = 250000;
 constexpr uint32_t kMaxRepeatCount = 16384;
 constexpr std::size_t kMaxOutputBytes = 64u * 1024u * 1024u;
+constexpr std::size_t kMaxExpandedLineBytes = 512u * 1024u;
+constexpr uint64_t kMaxPreprocessSteps = 1000000;
 
 inline bool is_ident_start_ch(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.';
@@ -22,6 +24,15 @@ inline bool is_ident_start_ch(char c) noexcept {
 
 inline bool is_ident_cont_ch(char c) noexcept {
     return is_ident_start_ch(c) || (c >= '0' && c <= '9') || c == '$';
+}
+
+// Macro parameter identifier chars: excludes `.` (ARM `$param.` concat / MASM `p.field`) and `$`
+inline bool is_macro_param_start_ch(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+inline bool is_macro_param_cont_ch(char c) noexcept {
+    return is_macro_param_start_ch(c) || (c >= '0' && c <= '9');
 }
 
 inline bool is_hex_ch(char c) noexcept {
@@ -47,18 +58,36 @@ inline bool iequals(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
-// Lookup constant with optional case-insensitive fallback for MASM/armasm64
+// Stack-allocated lowercase helper for hot-path transparent StringMap lookups (zero heap allocs)
+inline std::string_view lower_stack(std::string_view s, char (&buf)[128]) noexcept {
+    if (s.size() > 128) return {};
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return std::string_view{buf, s.size()};
+}
+
+// Lookup constant with zero-alloc optional case-insensitive fallback for MASM/armasm64
 bool lookup_const(const StringMap<int64_t>& consts, std::string_view name, bool ci,
                   int64_t& out) noexcept {
     if (auto it = consts.find(name); it != consts.end()) {
         out = it->second;
         return true;
     }
-    if (ci && name.size() <= 128) {
-        std::string lo = to_lower_ascii(name);
-        if (auto it = consts.find(lo); it != consts.end()) {
-            out = it->second;
-            return true;
+    if (ci) {
+        char buf[128];
+        if (auto lo = lower_stack(name, buf); !lo.empty()) {
+            if (auto it = consts.find(lo); it != consts.end()) {
+                out = it->second;
+                return true;
+            }
+        } else {
+            std::string lo_str = to_lower_ascii(name);
+            if (auto it = consts.find(lo_str); it != consts.end()) {
+                out = it->second;
+                return true;
+            }
         }
     }
     return false;
@@ -117,7 +146,11 @@ private:
         while (true) {
             if (match_str("||") || match_kw(":LOR:")) {
                 uint64_t rhs = 0;
-                if (!parse_land(rhs)) return false;
+                bool prev_no_eval = no_eval_;
+                if (out != 0) no_eval_ = true;
+                bool ok = parse_land(rhs);
+                no_eval_ = prev_no_eval;
+                if (!ok) return false;
                 out = (out != 0 || rhs != 0) ? 1u : 0u;
             } else {
                 break;
@@ -131,7 +164,11 @@ private:
         while (true) {
             if (match_str("&&") || match_kw(":LAND:")) {
                 uint64_t rhs = 0;
-                if (!parse_bitor(rhs)) return false;
+                bool prev_no_eval = no_eval_;
+                if (out == 0) no_eval_ = true;
+                bool ok = parse_bitor(rhs);
+                no_eval_ = prev_no_eval;
+                if (!ok) return false;
                 out = (out != 0 && rhs != 0) ? 1u : 0u;
             } else {
                 break;
@@ -297,7 +334,9 @@ private:
             } else if (match_str(">>") || match_kw("shr") || match_kw(":SHR:")) {
                 uint64_t rhs = 0;
                 if (!parse_add(rhs)) return false;
-                out = (rhs >= 64u) ? 0u : (out >> rhs);
+                int64_t sl = static_cast<int64_t>(out);
+                if (rhs >= 64u) out = (sl < 0) ? ~uint64_t{0} : 0u;
+                else out = static_cast<uint64_t>(sl >> rhs);
             } else {
                 break;
             }
@@ -342,7 +381,10 @@ private:
                 if (!parse_unary(rhs)) return false;
                 int64_t sr = static_cast<int64_t>(rhs);
                 int64_t sl = static_cast<int64_t>(out);
-                if (sr == 0) return false;
+                if (sr == 0) {
+                    if (no_eval_) { out = 0; continue; }
+                    return false;
+                }
                 if (sl == INT64_MIN && sr == -1) out = static_cast<uint64_t>(INT64_MIN);
                 else out = static_cast<uint64_t>(sl / sr);
             } else if ((pos_ < src_.size() && src_[pos_] == '%') || match_kw("mod") || match_kw(":MOD:")) {
@@ -354,7 +396,10 @@ private:
                 if (!parse_unary(rhs)) return false;
                 int64_t sr = static_cast<int64_t>(rhs);
                 int64_t sl = static_cast<int64_t>(out);
-                if (sr == 0) return false;
+                if (sr == 0) {
+                    if (no_eval_) { out = 0; continue; }
+                    return false;
+                }
                 if (sl == INT64_MIN && sr == -1) out = 0u;
                 else out = static_cast<uint64_t>(sl % sr);
             } else {
@@ -395,7 +440,12 @@ private:
             out = (out == 0) ? 1u : 0u;
             return true;
         }
-        if (match_kw("not") || match_kw(":LNOT:")) {
+        if (match_kw("not") || match_kw(":NOT:")) {
+            if (!parse_unary(out)) return false;
+            out = ~out;
+            return true;
+        }
+        if (match_kw(":LNOT:")) {
             if (!parse_unary(out)) return false;
             out = (out == 0) ? 1u : 0u;
             return true;
@@ -449,8 +499,9 @@ private:
             return true;
         }
 
-        // `:DEF:SYM` (armasm64)
-        if (syntax_ == ExprSyntax::ArmAsm && src_.substr(pos_).starts_with(":DEF:")) {
+        // `:DEF:SYM` (armasm64, case-insensitive)
+        if (syntax_ == ExprSyntax::ArmAsm && pos_ + 5 <= src_.size() &&
+            iequals(src_.substr(pos_, 5), ":def:")) {
             pos_ += 5;
             skip_ws();
             std::size_t st = pos_;
@@ -525,6 +576,10 @@ private:
                 out = static_cast<uint64_t>(iv);
                 return true;
             }
+            if (no_eval_) {
+                out = 0;
+                return true;
+            }
             return false;
         }
 
@@ -545,9 +600,14 @@ private:
         if (tok.empty()) return false;
 
         int base = 10;
+        const bool allow_suffix = (syntax_ == ExprSyntax::Nasm || syntax_ == ExprSyntax::Masm);
         if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
             base = 16;
             tok.remove_prefix(2);
+        } else if (allow_suffix && tok.size() >= 2 && (tok.back() == 'h' || tok.back() == 'H')) {
+            // Check trailing `h`/`H` BEFORE `0b` prefix so `0Bh` / `0B8h` parse as hex!
+            base = 16;
+            tok.remove_suffix(1);
         } else if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'b' || tok[1] == 'B')) {
             base = 2;
             tok.remove_prefix(2);
@@ -557,13 +617,10 @@ private:
         } else if (syntax_ == ExprSyntax::ArmAsm && tok.size() >= 3 && tok[0] == '2' && tok[1] == '_') {
             base = 2;
             tok.remove_prefix(2);
-        } else if (tok.size() >= 2 && (tok.back() == 'h' || tok.back() == 'H')) {
-            base = 16;
-            tok.remove_suffix(1);
-        } else if (tok.size() >= 2 && (tok.back() == 'b' || tok.back() == 'B')) {
+        } else if (allow_suffix && tok.size() >= 2 && (tok.back() == 'b' || tok.back() == 'B')) {
             base = 2;
             tok.remove_suffix(1);
-        } else if (tok.size() >= 2 &&
+        } else if (allow_suffix && tok.size() >= 2 &&
                    (tok.back() == 'o' || tok.back() == 'O' || tok.back() == 'q' || tok.back() == 'Q')) {
             base = 8;
             tok.remove_suffix(1);
@@ -588,6 +645,7 @@ private:
     const StringMap<int64_t>& consts_;
     ExprSyntax syntax_;
     bool case_insensitive_;
+    bool no_eval_ = false;
     std::size_t pos_ = 0;
     uint32_t depth_ = 0;
 };
@@ -610,6 +668,7 @@ struct SingleLineMacro {
     std::vector<std::string> params;  // empty for object-like
     std::string body;
     bool has_params = false;
+    bool case_insensitive = false;
 };
 
 struct CondFrame {
@@ -727,26 +786,62 @@ std::vector<std::string_view> split_macro_args(std::string_view s) {
     return out;
 }
 
-std::string strip_pp_comment(std::string_view line, Dialect dialect) {
+std::string strip_pp_comment(std::string_view line, Dialect dialect, bool allow_hash_comment = false) {
+    // Strip `//`, `;` (for NASM/MASM/ARM), `#` (optional for GAS non-`#` directives), and inline `/* ... */`
+    std::string out;
+    bool used_out = false;
     bool in_str = false;
     char quote = 0;
+    std::size_t cut = line.size();
     for (std::size_t i = 0; i < line.size(); ++i) {
         char c = line[i];
         if (in_str) {
-            if (c == '\\' && i + 1 < line.size()) ++i;
-            else if (c == quote) in_str = false;
+            if (used_out) out.push_back(c);
+            if (c == '\\' && i + 1 < line.size()) {
+                ++i;
+                if (used_out) out.push_back(line[i]);
+            } else if (c == quote) {
+                in_str = false;
+            }
             continue;
         }
-        if (c == '"' || c == '\'') { in_str = true; quote = c; continue; }
+        if (c == '"' || c == '\'') {
+            in_str = true;
+            quote = c;
+            if (used_out) out.push_back(c);
+            continue;
+        }
         if (c == '/' && i + 1 < line.size() && line[i + 1] == '/') {
-            return std::string(trim_ws(line.substr(0, i)));
+            cut = i;
+            break;
+        }
+        if (c == '/' && i + 1 < line.size() && line[i + 1] == '*') {
+            if (!used_out) {
+                out.assign(line.data(), i);
+                used_out = true;
+            }
+            auto end = line.find("*/", i + 2);
+            if (end == std::string_view::npos) {
+                cut = i;
+                break;
+            }
+            out.push_back(' ');
+            i = end + 1;
+            continue;
+        }
+        if (allow_hash_comment && c == '#') {
+            cut = i;
+            break;
         }
         if ((dialect == Dialect::NasmX86_64 || dialect == Dialect::MasmX86_64 ||
              dialect == Dialect::ArmAsm64) && c == ';') {
-            return std::string(trim_ws(line.substr(0, i)));
+            cut = i;
+            break;
         }
+        if (used_out) out.push_back(c);
     }
-    return std::string(trim_ws(line));
+    if (used_out) return std::string(trim_ws(out));
+    return std::string(trim_ws(line.substr(0, cut)));
 }
 
 class Preprocessor {
@@ -767,23 +862,26 @@ public:
             consts_["__ELF__"] = 1;
         } else if (dialect == Dialect::MasmX86_64) {
             consts_["_win64"] = 1;
-            consts_["_WIN64"] = 1;
         } else if (dialect == Dialect::ArmAsm64) {
             consts_["_m_arm64"] = 1;
-            consts_["_M_ARM64"] = 1;
         }
 
         // Apply CLI `-D NAME[=VAL]` overrides
         for (const auto& [k, v] : opts.defines) {
-            int64_t iv = 1;
-            if (!v.empty()) {
-                if (!eval_const_expr(v, consts_, syntax_, iv)) {
-                    single_macros_[key(k)] = SingleLineMacro{{}, v, false};
-                    iv = 1;
+            std::string kk = key(k);
+            if (v.empty()) {
+                consts_.erase(kk);
+                single_macros_[kk] = SingleLineMacro{{}, {}, false, ci_};
+            } else {
+                int64_t iv = 0;
+                if (eval_const_expr(v, consts_, syntax_, iv)) {
+                    consts_[kk] = iv;
+                    single_macros_.erase(kk);
+                } else {
+                    consts_.erase(kk);
+                    single_macros_[kk] = SingleLineMacro{{}, v, false, ci_};
                 }
             }
-            consts_[key(k)] = iv;
-            if (ci_) consts_[k] = iv;
         }
     }
 
@@ -804,6 +902,7 @@ public:
 
         PreprocessResult res;
         res.owned_text = std::move(out_);
+        res.has_owned = true;
         res.text = res.owned_text;
         res.consts = std::move(consts_);
         res.macros_expanded = macros_expanded_;
@@ -814,6 +913,76 @@ public:
 private:
     std::string key(std::string_view s) const {
         return ci_ ? to_lower_ascii(s) : std::string(s);
+    }
+
+    bool bump_step() noexcept {
+        if (++steps_ > kMaxPreprocessSteps) {
+            truncated_ = true;
+            return false;
+        }
+        return !truncated_;
+    }
+
+    const SingleLineMacro* find_single_macro(std::string_view tok) const {
+        if (!ci_) {
+            if (auto it = single_macros_.find(tok); it != single_macros_.end()) return &it->second;
+            // NASM `%idefine` fallback: lowercase lookup and check `case_insensitive`
+            if (dialect_ == Dialect::NasmX86_64) {
+                char buf[128];
+                std::string_view lo = lower_stack(tok, buf);
+                if (!lo.empty()) {
+                    if (auto it = single_macros_.find(lo); it != single_macros_.end() && it->second.case_insensitive) {
+                        return &it->second;
+                    }
+                } else {
+                    std::string los = to_lower_ascii(tok);
+                    if (auto it = single_macros_.find(los); it != single_macros_.end() && it->second.case_insensitive) {
+                        return &it->second;
+                    }
+                }
+            }
+            return nullptr;
+        }
+        char buf[128];
+        std::string_view lo = lower_stack(tok, buf);
+        if (!lo.empty()) {
+            auto it = single_macros_.find(lo);
+            return (it != single_macros_.end()) ? &it->second : nullptr;
+        }
+        std::string los = to_lower_ascii(tok);
+        auto it = single_macros_.find(los);
+        return (it != single_macros_.end()) ? &it->second : nullptr;
+    }
+
+    const MacroDef* find_macro(std::string_view tok) const {
+        if (!ci_) {
+            if (auto it = macros_.find(tok); it != macros_.end()) return &it->second;
+            // NASM `%imacro` fallback: lowercase lookup and check `case_insensitive`
+            if (dialect_ == Dialect::NasmX86_64) {
+                char buf[128];
+                std::string_view lo = lower_stack(tok, buf);
+                if (!lo.empty()) {
+                    if (auto it = macros_.find(lo); it != macros_.end() && it->second.case_insensitive) {
+                        return &it->second;
+                    }
+                } else {
+                    std::string los = to_lower_ascii(tok);
+                    if (auto it = macros_.find(los); it != macros_.end() && it->second.case_insensitive) {
+                        return &it->second;
+                    }
+                }
+            }
+            return nullptr;
+        }
+        char buf[128];
+        std::string_view lo = lower_stack(tok, buf);
+        if (!lo.empty()) {
+            auto it = macros_.find(lo);
+            return (it != macros_.end()) ? &it->second : nullptr;
+        }
+        std::string los = to_lower_ascii(tok);
+        auto it = macros_.find(los);
+        return (it != macros_.end()) ? &it->second : nullptr;
     }
 
     bool is_active() const noexcept {
@@ -829,8 +998,7 @@ private:
     bool is_defined(std::string_view sym) const {
         int64_t dummy = 0;
         if (lookup_const(consts_, sym, ci_, dummy)) return true;
-        std::string k = key(sym);
-        return single_macros_.contains(k) || macros_.contains(k);
+        return find_single_macro(sym) != nullptr || find_macro(sym) != nullptr;
     }
 
     void emit_line(std::string_view line) {
@@ -844,17 +1012,21 @@ private:
     }
 
     // Substitute object-like and function-like single-line defines (`#define`, `%define`, `TEXTEQU`)
-    std::string apply_single_macros(std::string_view line) const {
+    std::string apply_single_macros(std::string_view line) {
         if (single_macros_.empty()) return std::string(line);
         std::string cur(line);
-        for (int pass = 0; pass < 4; ++pass) {
+        for (int pass = 0; pass < 4 && !truncated_; ++pass) {
             bool changed = false;
             std::string next;
-            next.reserve(cur.size() + 32);
+            next.reserve(std::min<std::size_t>(cur.size() + 32, kMaxExpandedLineBytes));
             bool in_str = false;
             char qch = 0;
             std::size_t i = 0;
             while (i < cur.size()) {
+                if (next.size() > kMaxExpandedLineBytes) {
+                    truncated_ = true;
+                    return {};
+                }
                 char c = cur[i];
                 if (in_str) {
                     next.push_back(c);
@@ -868,30 +1040,49 @@ private:
                     std::size_t st = i;
                     while (i < cur.size() && is_ident_cont_ch(cur[i])) ++i;
                     std::string_view tok(cur.data() + st, i - st);
-                    auto it = single_macros_.find(key(tok));
-                    if (it != single_macros_.end()) {
-                        const auto& sm = it->second;
-                        if (!sm.has_params) {
-                            next.append(sm.body);
+                    const SingleLineMacro* sm = find_single_macro(tok);
+                    if (sm) {
+                        if (!sm->has_params) {
+                            if (next.size() + sm->body.size() > kMaxExpandedLineBytes) {
+                                truncated_ = true;
+                                return {};
+                            }
+                            next.append(sm->body);
                             changed = true;
                             continue;
                         }
-                        // Function-like macro invocation: `NAME(a, b)`
+                        // Function-like macro invocation: `NAME(a, b)` (quote-aware `)` scan)
                         std::size_t j = i;
                         while (j < cur.size() && (cur[j] == ' ' || cur[j] == '\t')) ++j;
                         if (j < cur.size() && cur[j] == '(') {
                             int depth = 1;
+                            bool arg_str = false;
+                            char arg_q = 0;
                             std::size_t arg_start = j + 1;
                             ++j;
                             while (j < cur.size() && depth > 0) {
-                                if (cur[j] == '(') ++depth;
-                                else if (cur[j] == ')') --depth;
+                                char ac = cur[j];
+                                if (arg_str) {
+                                    if (ac == '\\' && j + 1 < cur.size()) ++j;
+                                    else if (ac == arg_q) arg_str = false;
+                                } else if (ac == '"' || ac == '\'') {
+                                    arg_str = true;
+                                    arg_q = ac;
+                                } else if (ac == '(') {
+                                    ++depth;
+                                } else if (ac == ')') {
+                                    --depth;
+                                }
                                 ++j;
                             }
                             if (depth == 0) {
                                 auto args = split_macro_args(
                                     std::string_view(cur.data() + arg_start, (j - 1) - arg_start));
-                                std::string expanded = substitute_params(sm.body, sm.params, args);
+                                std::string expanded = substitute_params(sm->body, sm->params, args);
+                                if (next.size() + expanded.size() > kMaxExpandedLineBytes) {
+                                    truncated_ = true;
+                                    return {};
+                                }
                                 next.append(expanded);
                                 i = j;
                                 changed = true;
@@ -911,21 +1102,31 @@ private:
         return cur;
     }
 
-    static std::string substitute_params(std::string_view body,
-                                         const std::vector<std::string>& params,
-                                         const std::vector<std::string_view>& args) {
+    std::string substitute_params(std::string_view body,
+                                  const std::vector<std::string>& params,
+                                  const std::vector<std::string_view>& args) {
         std::string out;
-        out.reserve(body.size() + 32);
+        out.reserve(std::min<std::size_t>(body.size() + 32, kMaxExpandedLineBytes));
         std::size_t i = 0;
         while (i < body.size()) {
-            if (is_ident_start_ch(body[i])) {
+            if (out.size() > kMaxExpandedLineBytes) {
+                truncated_ = true;
+                return {};
+            }
+            if (is_macro_param_start_ch(body[i])) {
                 std::size_t st = i;
-                while (i < body.size() && is_ident_cont_ch(body[i])) ++i;
+                while (i < body.size() && is_macro_param_cont_ch(body[i])) ++i;
                 std::string_view tok = body.substr(st, i - st);
                 bool replaced = false;
                 for (std::size_t pi = 0; pi < params.size(); ++pi) {
                     if (tok == params[pi]) {
-                        if (pi < args.size()) out.append(args[pi]);
+                        if (pi < args.size()) {
+                            if (out.size() + args[pi].size() > kMaxExpandedLineBytes) {
+                                truncated_ = true;
+                                return {};
+                            }
+                            out.append(args[pi]);
+                        }
                         replaced = true;
                         break;
                     }
@@ -940,7 +1141,7 @@ private:
 
     void expand_macro(const MacroDef& md, std::string_view arg_str, std::string_view arm_label,
                       uint32_t depth) {
-        if (depth >= kMaxExpansionDepth || truncated_) return;
+        if (depth >= kMaxExpansionDepth || !bump_step()) return;
         ++macros_expanded_;
         uint64_t uid = ++unique_counter_;
         auto args = arg_str.empty() ? std::vector<std::string_view>{} : split_macro_args(arg_str);
@@ -949,34 +1150,42 @@ private:
         inst_lines.reserve(md.body.size());
         std::string uid_str;
         append_u64(uid_str, uid);
+        std::size_t total_inst_bytes = 0;
 
         for (const std::string& bline : md.body) {
+            if (!bump_step()) return;
             std::string exp;
-            exp.reserve(bline.size() + 32);
+            exp.reserve(std::min<std::size_t>(bline.size() + 32, kMaxExpandedLineBytes));
 
             if (md.is_nasm) {
-                // Substitute `%%local`, `%0`, `%1..%9`, `%{1}`
+                // Substitute `%%local`, `%0`, `%1..%N`, `%{N}`
                 for (std::size_t i = 0; i < bline.size(); ) {
+                    if (exp.size() > kMaxExpandedLineBytes) { truncated_ = true; return; }
                     if (bline[i] == '%' && i + 1 < bline.size()) {
                         if (bline[i + 1] == '%') {
                             i += 2;
                             std::size_t st = i;
-                            while (i < bline.size() && is_ident_cont_ch(bline[i])) ++i;
+                            while (i < bline.size() && is_macro_param_cont_ch(bline[i])) ++i;
                             exp.append(".Lmac_");
                             exp.append(uid_str);
                             exp.push_back('_');
                             exp.append(bline.data() + st, i - st);
                             continue;
                         }
-                        if (bline[i + 1] == '0') {
+                        if (bline[i + 1] == '0' && (i + 2 >= bline.size() || bline[i + 2] < '0' || bline[i + 2] > '9')) {
                             append_u64(exp, args.size());
                             i += 2;
                             continue;
                         }
                         if (bline[i + 1] >= '1' && bline[i + 1] <= '9') {
-                            std::size_t idx = static_cast<std::size_t>(bline[i + 1] - '1');
-                            if (idx < args.size()) exp.append(args[idx]);
-                            i += 2;
+                            std::size_t j = i + 1;
+                            uint32_t pn = 0;
+                            while (j < bline.size() && bline[j] >= '0' && bline[j] <= '9') {
+                                if (pn < 10000) pn = pn * 10u + static_cast<uint32_t>(bline[j] - '0');
+                                ++j;
+                            }
+                            if (pn >= 1 && pn <= args.size()) exp.append(args[pn - 1]);
+                            i = j;
                             continue;
                         }
                         if (bline[i + 1] == '{') {
@@ -995,12 +1204,13 @@ private:
                     exp.push_back(bline[i++]);
                 }
             } else if (md.is_arm) {
-                // Substitute `$param` and `$label`
+                // Substitute `$param` and `$label` (using `is_macro_param_*` so `$param.` works!)
                 for (std::size_t i = 0; i < bline.size(); ) {
-                    if (bline[i] == '$' && i + 1 < bline.size() && is_ident_start_ch(bline[i + 1])) {
+                    if (exp.size() > kMaxExpandedLineBytes) { truncated_ = true; return; }
+                    if (bline[i] == '$' && i + 1 < bline.size() && is_macro_param_start_ch(bline[i + 1])) {
                         ++i;
                         std::size_t st = i;
-                        while (i < bline.size() && is_ident_cont_ch(bline[i])) ++i;
+                        while (i < bline.size() && is_macro_param_cont_ch(bline[i])) ++i;
                         std::string_view pname(bline.data() + st, i - st);
                         bool replaced = false;
                         if (!md.locals.empty() && iequals(pname, md.locals[0])) {
@@ -1028,9 +1238,10 @@ private:
             } else if (md.is_masm) {
                 // MASM: identifier-based parameter + LOCAL substitution (case-insensitive)
                 for (std::size_t i = 0; i < bline.size(); ) {
-                    if (is_ident_start_ch(bline[i])) {
+                    if (exp.size() > kMaxExpandedLineBytes) { truncated_ = true; return; }
+                    if (is_macro_param_start_ch(bline[i])) {
                         std::size_t st = i;
-                        while (i < bline.size() && is_ident_cont_ch(bline[i])) ++i;
+                        while (i < bline.size() && is_macro_param_cont_ch(bline[i])) ++i;
                         std::string_view tok(bline.data() + st, i - st);
                         bool replaced = false;
                         for (const auto& loc : md.locals) {
@@ -1059,8 +1270,9 @@ private:
                     }
                 }
             } else {
-                // GAS: `\param`, `\(param)`, `\@`
+                // GAS: `\param`, `\()`, `\@`
                 for (std::size_t i = 0; i < bline.size(); ) {
+                    if (exp.size() > kMaxExpandedLineBytes) { truncated_ = true; return; }
                     if (bline[i] == '\\' && i + 1 < bline.size()) {
                         if (bline[i + 1] == '@') {
                             exp.append(uid_str);
@@ -1071,10 +1283,10 @@ private:
                             i += 3;  // GAS token-pasting `\()`
                             continue;
                         }
-                        if (is_ident_start_ch(bline[i + 1])) {
+                        if (is_macro_param_start_ch(bline[i + 1])) {
                             ++i;
                             std::size_t st = i;
-                            while (i < bline.size() && is_ident_cont_ch(bline[i])) ++i;
+                            while (i < bline.size() && is_macro_param_cont_ch(bline[i])) ++i;
                             std::string_view pname(bline.data() + st, i - st);
                             bool replaced = false;
                             for (std::size_t pi = 0; pi < md.params.size(); ++pi) {
@@ -1095,6 +1307,11 @@ private:
                     exp.push_back(bline[i++]);
                 }
             }
+            total_inst_bytes += exp.size();
+            if (total_inst_bytes > kMaxOutputBytes - std::min(out_.size(), kMaxOutputBytes)) {
+                truncated_ = true;
+                return;
+            }
             inst_lines.push_back(std::move(exp));
         }
 
@@ -1108,6 +1325,7 @@ private:
         if (depth >= kMaxExpansionDepth || truncated_) return;
 
         for (std::size_t li = 0; li < lines.size(); ++li) {
+            if (!bump_step()) return;
             if (truncated_) return;
             std::string_view raw = lines[li];
             std::string_view t = trim_ws(raw);
@@ -1201,18 +1419,18 @@ private:
                     std::string_view w0 = (sp == std::string_view::npos) ? ts : ts.substr(0, sp);
                     std::string_view rest = (sp == std::string_view::npos) ? std::string_view{} : trim_ws(ts.substr(sp));
 
-                    auto it = macros_.find(key(w0));
-                    if (it != macros_.end()) {
-                        expand_macro(it->second, rest, arm_lbl, depth);
+                    const MacroDef* md_hit = find_macro(w0);
+                    if (md_hit) {
+                        expand_macro(*md_hit, rest, arm_lbl, depth);
                         continue;
                     }
                     if (dialect_ == Dialect::ArmAsm64 && !rest.empty() && !w0.ends_with(":")) {
                         auto sp2 = rest.find_first_of(" \t");
                         std::string_view w1 = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
                         std::string_view rest2 = (sp2 == std::string_view::npos) ? std::string_view{} : trim_ws(rest.substr(sp2));
-                        auto it2 = macros_.find(key(w1));
-                        if (it2 != macros_.end()) {
-                            expand_macro(it2->second, rest2, w0, depth);
+                        const MacroDef* md_hit2 = find_macro(w1);
+                        if (md_hit2) {
+                            expand_macro(*md_hit2, rest2, w0, depth);
                             continue;
                         }
                     }
@@ -1223,12 +1441,14 @@ private:
         }
     }
 
-    void parse_single_define(std::string_view arg) {
+    void parse_single_define(std::string_view arg, bool force_ci = false) {
         arg = trim_ws(arg);
         if (arg.empty() || !is_ident_start_ch(arg.front())) return;
         std::size_t i = 0;
         while (i < arg.size() && is_ident_cont_ch(arg[i])) ++i;
         std::string_view name = arg.substr(0, i);
+        bool is_ci = ci_ || force_ci;
+        std::string mk = is_ci ? to_lower_ascii(name) : std::string(name);
 
         // Function-like `NAME(a, b) body` (no space between NAME and '(')
         if (i < arg.size() && arg[i] == '(') {
@@ -1236,26 +1456,32 @@ private:
             if (rp == std::string_view::npos) return;
             SingleLineMacro sm;
             sm.has_params = true;
+            sm.case_insensitive = is_ci;
             for (auto p : split_macro_args(arg.substr(i + 1, rp - (i + 1)))) {
                 if (!p.empty()) sm.params.emplace_back(p);
             }
             sm.body = std::string(trim_ws(arg.substr(rp + 1)));
-            single_macros_[key(name)] = std::move(sm);
+            consts_.erase(mk);
+            single_macros_[mk] = std::move(sm);
             return;
         }
 
         std::string_view val = trim_ws(arg.substr(i));
         if (val.empty()) {
-            consts_[key(name)] = 1;
+            consts_[mk] = 1;
+            single_macros_.erase(mk);
             return;
         }
         int64_t iv = 0;
         if (eval_const_expr(val, consts_, syntax_, iv)) {
-            consts_[key(name)] = iv;
-            // Also keep as single-line macro so register/immediate substitution works if needed
-            single_macros_[key(name)] = SingleLineMacro{{}, std::string(val), false};
+            consts_[mk] = iv;
+            // Store evaluated numeric value so self-referential `#define A A + 1` never spirals
+            std::string dec;
+            append_i64(dec, iv);
+            single_macros_[mk] = SingleLineMacro{{}, std::move(dec), false, is_ci};
         } else {
-            single_macros_[key(name)] = SingleLineMacro{{}, std::string(val), false};
+            consts_.erase(mk);
+            single_macros_[mk] = SingleLineMacro{{}, std::string(val), false, is_ci};
         }
     }
 
@@ -1264,34 +1490,40 @@ private:
         auto sp = t.find_first_of(" \t");
         std::string_view w0 = (sp == std::string_view::npos) ? t : t.substr(0, sp);
         std::string_view arg = (sp == std::string_view::npos) ? std::string_view{} : trim_ws(t.substr(sp));
-        std::string arg_clean = strip_pp_comment(arg, dialect_);
+        auto clean = [&]() {
+            bool is_gas = (dialect_ == Dialect::GasAttX86_64 || dialect_ == Dialect::GasIntelX86_64 ||
+                           dialect_ == Dialect::GasAArch64);
+            return strip_pp_comment(arg, dialect_, is_gas);
+        };
 
         if (dialect_ == Dialect::GasAttX86_64 || dialect_ == Dialect::GasIntelX86_64 ||
             dialect_ == Dialect::GasAArch64) {
             if (w0.front() != '.') return false;
             if (iequals(w0, ".if") || iequals(w0, ".ifne")) {
-                bool p = is_active(); bool c = p && eval_cond(arg_clean);
+                bool p = is_active(); bool c = p && eval_cond(clean());
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, ".ifeq")) {
-                bool p = is_active(); bool c = p && !eval_cond(arg_clean);
+                bool p = is_active(); bool c = p && !eval_cond(clean());
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, ".ifdef") || iequals(w0, ".ifndef")) {
                 bool p = is_active();
-                bool c = p && (iequals(w0, ".ifdef") ? is_defined(arg_clean) : !is_defined(arg_clean));
+                std::string ac = clean();
+                bool c = p && (iequals(w0, ".ifdef") ? is_defined(ac) : !is_defined(ac));
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, ".ifb") || iequals(w0, ".ifnb")) {
                 bool p = is_active();
-                bool c = p && (iequals(w0, ".ifb") ? arg_clean.empty() : !arg_clean.empty());
+                std::string ac = clean();
+                bool c = p && (iequals(w0, ".ifb") ? ac.empty() : !ac.empty());
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, ".elseif")) {
                 if (!cond_stack_.empty()) {
                     auto& cf = cond_stack_.back();
                     if (!cf.parent_active || cf.any_taken) cf.this_active = false;
-                    else { cf.this_active = eval_cond(arg_clean); if (cf.this_active) cf.any_taken = true; }
+                    else { cf.this_active = eval_cond(clean()); if (cf.this_active) cf.any_taken = true; }
                 }
                 return true;
             }
@@ -1313,17 +1545,19 @@ private:
         if (dialect_ == Dialect::NasmX86_64) {
             if (w0.front() != '%') return false;
             if (iequals(w0, "%if")) {
-                bool p = is_active(); bool c = p && eval_cond(arg_clean);
+                bool p = is_active(); bool c = p && eval_cond(clean());
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, "%ifdef") || iequals(w0, "%ifndef")) {
                 bool p = is_active();
-                bool c = p && (iequals(w0, "%ifdef") ? is_defined(arg_clean) : !is_defined(arg_clean));
+                std::string ac = clean();
+                bool c = p && (iequals(w0, "%ifdef") ? is_defined(ac) : !is_defined(ac));
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, "%ifidn") || iequals(w0, "%ifidni")) {
                 bool p = is_active();
-                auto parts = split_macro_args(arg_clean);
+                std::string ac = clean();
+                auto parts = split_macro_args(ac);
                 bool eq = (parts.size() >= 2) &&
                           (iequals(w0, "%ifidn") ? (parts[0] == parts[1]) : iequals(parts[0], parts[1]));
                 bool c = p && eq;
@@ -1334,8 +1568,9 @@ private:
                     auto& cf = cond_stack_.back();
                     if (!cf.parent_active || cf.any_taken) cf.this_active = false;
                     else {
-                        bool c = iequals(w0, "%elif") ? eval_cond(arg_clean)
-                                 : (iequals(w0, "%elifdef") ? is_defined(arg_clean) : !is_defined(arg_clean));
+                        std::string ac = clean();
+                        bool c = iequals(w0, "%elif") ? eval_cond(ac)
+                                 : (iequals(w0, "%elifdef") ? is_defined(ac) : !is_defined(ac));
                         cf.this_active = c;
                         if (c) cf.any_taken = true;
                     }
@@ -1359,23 +1594,24 @@ private:
 
         if (dialect_ == Dialect::MasmX86_64) {
             if (iequals(w0, "if")) {
-                bool p = is_active(); bool c = p && eval_cond(arg_clean);
+                bool p = is_active(); bool c = p && eval_cond(clean());
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, "ife")) {
-                bool p = is_active(); bool c = p && !eval_cond(arg_clean);
+                bool p = is_active(); bool c = p && !eval_cond(clean());
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, "ifdef") || iequals(w0, "ifndef")) {
                 bool p = is_active();
-                bool c = p && (iequals(w0, "ifdef") ? is_defined(arg_clean) : !is_defined(arg_clean));
+                std::string ac = clean();
+                bool c = p && (iequals(w0, "ifdef") ? is_defined(ac) : !is_defined(ac));
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, "elseif")) {
                 if (!cond_stack_.empty()) {
                     auto& cf = cond_stack_.back();
                     if (!cf.parent_active || cf.any_taken) cf.this_active = false;
-                    else { cf.this_active = eval_cond(arg_clean); if (cf.this_active) cf.any_taken = true; }
+                    else { cf.this_active = eval_cond(clean()); if (cf.this_active) cf.any_taken = true; }
                 }
                 return true;
             }
@@ -1396,7 +1632,7 @@ private:
 
         if (dialect_ == Dialect::ArmAsm64) {
             if (iequals(w0, "if") || w0 == "[") {
-                bool p = is_active(); bool c = p && eval_cond(arg_clean);
+                bool p = is_active(); bool c = p && eval_cond(clean());
                 cond_stack_.push_back({p, c, c}); return true;
             }
             if (iequals(w0, "else") || w0 == "|") {
@@ -1477,7 +1713,7 @@ private:
                 }
                 if (count > 0) {
                     uint32_t n = static_cast<uint32_t>(std::min<int64_t>(count, kMaxRepeatCount));
-                    for (uint32_t k = 0; k < n && !truncated_; ++k) {
+                    for (uint32_t k = 0; k < n && bump_step(); ++k) {
                         process_lines(body, depth + 1);
                     }
                 }
@@ -1555,7 +1791,7 @@ private:
                 }
                 if (count > 0) {
                     uint32_t n = static_cast<uint32_t>(std::min<int64_t>(count, kMaxRepeatCount));
-                    for (uint32_t k = 0; k < n && !truncated_; ++k) {
+                    for (uint32_t k = 0; k < n && bump_step(); ++k) {
                         process_lines(body, depth + 1);
                     }
                 }
@@ -1584,7 +1820,7 @@ private:
                 }
                 if (count > 0) {
                     uint32_t n = static_cast<uint32_t>(std::min<int64_t>(count, kMaxRepeatCount));
-                    for (uint32_t k = 0; k < n && !truncated_; ++k) {
+                    for (uint32_t k = 0; k < n && bump_step(); ++k) {
                         process_lines(body, depth + 1);
                     }
                 }
@@ -1693,7 +1929,7 @@ private:
                     }
                     body.push_back(lines[li]);
                 }
-                for (uint32_t iter = 0; iter < kMaxRepeatCount && !truncated_ && eval_cond(cond_expr); ++iter) {
+                for (uint32_t iter = 0; iter < kMaxRepeatCount && bump_step() && eval_cond(cond_expr); ++iter) {
                     process_lines(body, depth + 1);
                 }
                 return true;
@@ -1711,7 +1947,7 @@ private:
         if (dialect_ == Dialect::GasAttX86_64 || dialect_ == Dialect::GasIntelX86_64 ||
             dialect_ == Dialect::GasAArch64) {
             if (iequals(w0, ".equ") || iequals(w0, ".set")) {
-                std::string arg_clean = strip_pp_comment(rest, dialect_);
+                std::string arg_clean = strip_pp_comment(rest, dialect_, true);
                 auto parts = split_macro_args(arg_clean);
                 if (parts.size() >= 2) {
                     int64_t iv = 0;
@@ -1727,7 +1963,7 @@ private:
         if (dialect_ == Dialect::NasmX86_64) {
             if (iequals(w0, "%define") || iequals(w0, "%idefine")) {
                 std::string arg_clean = strip_pp_comment(rest, dialect_);
-                parse_single_define(arg_clean);
+                parse_single_define(arg_clean, iequals(w0, "%idefine"));
                 return true;
             }
             if (iequals(w0, "%assign")) {
@@ -1774,14 +2010,18 @@ private:
                 std::string expr = strip_pp_comment(rest.substr(sp2), dialect_);
                 int64_t iv = 0;
                 if (eval_const_expr(expr, consts_, syntax_, iv)) {
-                    consts_[key(w0)] = iv;
+                    std::string kk = key(w0);
+                    consts_[kk] = iv;
+                    single_macros_.erase(kk);
                 } else {
                     // Text EQU alias (e.g. `ARG1 EQU rcx`)
                     std::string_view ev = trim_ws(expr);
                     if (ev.size() >= 2 && ev.front() == '<' && ev.back() == '>') {
                         ev = ev.substr(1, ev.size() - 2);
                     }
-                    single_macros_[key(w0)] = SingleLineMacro{{}, std::string(ev), false};
+                    std::string kk = key(w0);
+                    consts_.erase(kk);
+                    single_macros_[kk] = SingleLineMacro{{}, std::string(ev), false, true};
                 }
                 return true;
             }
@@ -1791,7 +2031,9 @@ private:
                 if (ev.size() >= 2 && ev.front() == '<' && ev.back() == '>') {
                     ev = ev.substr(1, ev.size() - 2);
                 }
-                single_macros_[key(w0)] = SingleLineMacro{{}, std::string(ev), false};
+                std::string kk = key(w0);
+                consts_.erase(kk);
+                single_macros_[kk] = SingleLineMacro{{}, std::string(ev), false, true};
                 return true;
             }
             return false;
@@ -1822,6 +2064,7 @@ private:
     std::string out_;
     uint64_t unique_counter_ = 0;
     uint64_t macros_expanded_ = 0;
+    uint64_t steps_ = 0;
     uint32_t out_lines_ = 0;
     bool truncated_ = false;
 };

@@ -541,8 +541,12 @@ def build_human_corpus(
     )
     arm_files = sorted(
         set(
-            glob.glob(str(human_dir / "**" / "*aarch64*" / "*.[sS]"), recursive=True)
-            + glob.glob(str(human_dir / "**" / "*arm64*elf_gas.S"), recursive=True)
+            p
+            for p in (
+                glob.glob(str(human_dir / "**" / "*aarch64*" / "*.[sS]"), recursive=True)
+                + glob.glob(str(human_dir / "**" / "*arm64*elf_gas.S"), recursive=True)
+            )
+            if "macho_gas" not in p
         )
     )
     darwin_arm_files = sorted(
