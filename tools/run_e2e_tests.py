@@ -14,96 +14,171 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProc
     return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
 
 
+def find_c_compiler(host_os: str) -> str | None:
+    if host_os == "Darwin":
+        # Prefer Apple's system clang on macOS so SDK sysroot resolution works even when
+        # Homebrew LLVM precedes /usr/bin in PATH.
+        if Path("/usr/bin/clang").is_file():
+            return "/usr/bin/clang"
+        return shutil.which("clang") or shutil.which("cc")
+    return shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+
+
+def verify_debug_and_unwind(obj_path: Path, fmt: str, label: str) -> bool:
+    if fmt == "elf":
+        if shutil.which("readelf"):
+            r = run_cmd(["readelf", "-S", str(obj_path)])
+            if r.returncode != 0 or ".eh_frame" not in r.stdout or ".debug_info" not in r.stdout:
+                print(f"[E2E FAIL] {label}: missing .eh_frame or .debug_info\n{r.stderr}",
+                      file=sys.stderr)
+                return False
+    elif fmt == "macho":
+        if shutil.which("otool"):
+            r = run_cmd(["otool", "-l", str(obj_path)])
+            has_unwind = "__compact_unwind" in r.stdout or "__eh_frame" in r.stdout
+            has_debug = "__debug_info" in r.stdout
+            if r.returncode != 0 or not has_unwind or not has_debug:
+                print(f"[E2E FAIL] {label}: missing Mach-O unwind or __debug_info\n{r.stderr}",
+                      file=sys.stderr)
+                return False
+    return True
+
+
+def verify_aarch64_disasm(obj_path: Path, host_os: str, host_arch: str, label: str) -> bool:
+    objdump: str | None = shutil.which("aarch64-linux-gnu-objdump")
+    if not objdump and host_os == "Linux" and host_arch == "aarch64":
+        objdump = shutil.which("objdump")
+    if not objdump:
+        objdump = shutil.which("llvm-objdump")
+    if not objdump:
+        return True
+    rd = run_cmd([objdump, "-d", str(obj_path)])
+    if rd.returncode != 0 or "ret" not in rd.stdout:
+        print(f"[E2E FAIL] aarch64 objdump ({objdump}) {label}:\n{rd.stdout}{rd.stderr}",
+              file=sys.stderr)
+        return False
+    return True
+
+
+def run_native_c_interop(
+    aw_file: Path,
+    c_driver: Path,
+    obj_out: Path,
+    exe_out: Path,
+    host_os: str,
+    host_arch: str,
+    cc: str | None,
+) -> bool:
+    if not c_driver.exists():
+        return True
+    if not cc:
+        print(f"[E2E FAIL] {aw_file.name}: no C compiler available for native link",
+              file=sys.stderr)
+        return False
+
+    link_cmd = [cc]
+    if host_os == "Linux" and host_arch == "x86_64":
+        link_cmd.append("-no-pie")
+    link_cmd.extend([str(c_driver), str(obj_out), "-o", str(exe_out)])
+
+    r2 = run_cmd(link_cmd)
+    if r2.returncode != 0:
+        print(f"[E2E FAIL] link {aw_file.name} ({' '.join(link_cmd)}):\n{r2.stderr}",
+              file=sys.stderr)
+        return False
+
+    r3 = run_cmd([str(exe_out)])
+    if r3.returncode != 0:
+        print(f"[E2E FAIL] run {aw_file.name} rc={r3.returncode}:\n{r3.stdout}{r3.stderr}",
+              file=sys.stderr)
+        dis = shutil.which("llvm-objdump") or shutil.which("objdump")
+        if dis:
+            rd = run_cmd([dis, "-d", "-r", str(obj_out)])
+            if rd.stdout:
+                print(f"--- {dis} -d -r {obj_out.name} ---\n{rd.stdout}", file=sys.stderr)
+        return False
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--dir", type=Path, required=True)
     args = ap.parse_args()
 
+    host_os = platform.system()
+    raw_arch = platform.machine().lower()
+    if raw_arch in ("x86_64", "amd64"):
+        host_arch = "x86_64"
+    elif raw_arch in ("aarch64", "arm64"):
+        host_arch = "aarch64"
+    else:
+        host_arch = raw_arch
+
+    native_triple: str | None = None
+    if host_os == "Linux" and host_arch in ("x86_64", "aarch64"):
+        native_triple = f"{host_arch}-linux-elf"
+    elif host_os == "Darwin" and host_arch in ("x86_64", "aarch64"):
+        native_triple = f"{host_arch}-macos-macho"
+
+    cc = find_c_compiler(host_os) if native_triple else None
+
     passed = 0
     failed = 0
+
+    suites = [
+        ("*_x86_64.aw", [
+            ("x86_64-linux-elf", ".elf.o", "elf"),
+            ("x86_64-macos-macho", ".macho.o", "macho"),
+            ("x86_64-windows-coff", ".coff.obj", "coff"),
+        ]),
+        ("*_aarch64.aw", [
+            ("aarch64-linux-elf", ".elf.o", "elf"),
+            ("aarch64-macos-macho", ".macho.o", "macho"),
+            ("aarch64-windows-coff", ".coff.obj", "coff"),
+        ]),
+    ]
 
     with tempfile.TemporaryDirectory(prefix="asmwise_e2e_") as td:
         tmp = Path(td)
 
-        # 1. Native x86-64 Linux ELF64 assemble + C-interop link + execute + DWARF/CFI check
-        if platform.system() == "Linux" and platform.machine() == "x86_64":
-            for aw_file in sorted(args.dir.glob("*_x86_64.aw")):
-                c_driver = aw_file.with_suffix(".c")
-                obj_out = tmp / (aw_file.stem + ".o")
-                exe_out = tmp / aw_file.stem
-
-                r1 = run_cmd([args.bin, "--target", "x86_64-linux-elf", "-I", str(args.dir),
-                              "-o", str(obj_out), str(aw_file)])
-                if r1.returncode != 0:
-                    print(f"[E2E FAIL] assemble {aw_file.name}:\n{r1.stderr}", file=sys.stderr)
-                    failed += 1
-                    continue
-
-                if c_driver.exists():
-                    cc = shutil.which("clang") or shutil.which("gcc")
-                    r2 = run_cmd([cc, "-no-pie", str(c_driver), str(obj_out), "-o", str(exe_out)])
-                    if r2.returncode != 0:
-                        print(f"[E2E FAIL] link {aw_file.name}:\n{r2.stderr}", file=sys.stderr)
-                        failed += 1
-                        continue
-
-                    r3 = run_cmd([str(exe_out)])
-                    if r3.returncode != 0:
-                        print(f"[E2E FAIL] run {aw_file.name} rc={r3.returncode}:\n{r3.stdout}{r3.stderr}",
-                              file=sys.stderr)
-                        failed += 1
-                        continue
-
-                # Structural DWARF v5 + .eh_frame verification via readelf if available
-                if shutil.which("readelf"):
-                    r4 = run_cmd(["readelf", "-S", str(obj_out)])
-                    if ".eh_frame" not in r4.stdout or ".debug_info" not in r4.stdout:
-                        print(f"[E2E FAIL] {aw_file.name}: missing .eh_frame or .debug_info",
-                              file=sys.stderr)
-                        failed += 1
-                        continue
-
-                # Also verify Mach-O64 & PE/COFF64 cross-emission from same x86_64 .aw source!
-                for triple, ext in [("x86_64-macos-macho", ".macho.o"),
-                                    ("x86_64-windows-coff", ".coff.obj")]:
-                    cross_out = tmp / (aw_file.stem + ext)
-                    rc = run_cmd([args.bin, "--target", triple, "-I", str(args.dir),
-                                  "-o", str(cross_out), str(aw_file)])
-                    if rc.returncode != 0 or not cross_out.exists() or cross_out.stat().st_size < 64:
-                        print(f"[E2E FAIL] cross-emit {triple} {aw_file.name}:\n{rc.stderr}",
-                              file=sys.stderr)
-                        failed += 1
-                        break
-                else:
-                    passed += 1
-
-        # 2. AArch64 cross-assembly + structural verification across ELF64 / Mach-O64 / COFF64
-        for aw_file in sorted(args.dir.glob("*_aarch64.aw")):
-            ok = True
-            for triple, ext in [("aarch64-linux-elf", ".elf.o"),
-                                ("aarch64-macos-macho", ".macho.o"),
-                                ("aarch64-windows-coff", ".coff.obj")]:
-                out_p = tmp / (aw_file.stem + ext)
-                r = run_cmd([args.bin, "--target", triple, "-I", str(args.dir),
-                             "-o", str(out_p), str(aw_file)])
-                if r.returncode != 0 or not out_p.exists():
-                    print(f"[E2E FAIL] aarch64 {triple} {aw_file.name}:\n{r.stderr}", file=sys.stderr)
-                    ok = False
-                    break
-                if triple == "aarch64-linux-elf" and shutil.which("aarch64-linux-gnu-objdump"):
-                    rd = run_cmd(["aarch64-linux-gnu-objdump", "-d", str(out_p)])
-                    if rd.returncode != 0 or "ret" not in rd.stdout:
-                        print(f"[E2E FAIL] aarch64 objdump {aw_file.name}:\n{rd.stdout}{rd.stderr}",
+        for pattern, targets in suites:
+            for aw_file in sorted(args.dir.glob(pattern)):
+                ok = True
+                for triple, ext, fmt in targets:
+                    out_p = tmp / (aw_file.stem + ext)
+                    r = run_cmd([args.bin, "--target", triple, "-I", str(args.dir),
+                                 "-o", str(out_p), str(aw_file)])
+                    if r.returncode != 0 or not out_p.exists() or out_p.stat().st_size < 64:
+                        print(f"[E2E FAIL] assemble {triple} {aw_file.name}:\n{r.stderr}",
                               file=sys.stderr)
                         ok = False
                         break
-            if ok:
-                passed += 1
-            else:
-                failed += 1
 
-    print(f"[E2E] {passed} passed, {failed} failed")
+                    if triple == "aarch64-linux-elf":
+                        if not verify_aarch64_disasm(out_p, host_os, host_arch, aw_file.name):
+                            ok = False
+                            break
+
+                    if triple == native_triple:
+                        if not verify_debug_and_unwind(out_p, fmt, aw_file.name):
+                            ok = False
+                            break
+                        exe_out = tmp / aw_file.stem
+                        if not run_native_c_interop(
+                            aw_file, aw_file.with_suffix(".c"), out_p, exe_out,
+                            host_os, host_arch, cc
+                        ):
+                            ok = False
+                            break
+
+                if ok:
+                    passed += 1
+                else:
+                    failed += 1
+
+    mode = f"native={native_triple}" if native_triple else "cross-only"
+    print(f"[E2E] {passed} passed, {failed} failed ({host_os}/{host_arch}, {mode})")
     return 1 if failed else 0
 
 

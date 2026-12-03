@@ -195,6 +195,7 @@ AW_TEST(object, emit_aarch64_elf64_macho64_coff64_with_debug_and_unwind) {
         AW_CHECK_EQ((*bytes)[1], 'E');
         AW_CHECK(contains_bytes(*bytes, ".eh_frame"));
         AW_CHECK(contains_bytes(*bytes, ".debug_info"));
+        AW_CHECK(contains_bytes(*bytes, "$x"));
     }
 
     // 2. AArch64 Mach-O64 (Apple Silicon)

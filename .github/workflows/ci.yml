@@ -4,33 +4,99 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    name: Linux (${{ matrix.arch }} / ${{ matrix.compiler }} / ${{ matrix.build }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        compiler: [clang++, g++]
-        build: [debug, release]
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+            compiler: clang++
+            build: debug
+          - os: ubuntu-latest
+            arch: x86_64
+            compiler: clang++
+            build: release
+          - os: ubuntu-latest
+            arch: x86_64
+            compiler: g++
+            build: debug
+          - os: ubuntu-latest
+            arch: x86_64
+            compiler: g++
+            build: release
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            compiler: clang++
+            build: debug
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            compiler: clang++
+            build: release
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            compiler: g++
+            build: debug
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            compiler: g++
+            build: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Install toolchain and LLVM
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-dev llvm clang g++ make python3 binutils-aarch64-linux-gnu
-      - name: Build and test (${{ matrix.compiler }} / ${{ matrix.build }})
+          EXTRA_PKGS=""
+          if [ "$(uname -m)" = "x86_64" ]; then
+            EXTRA_PKGS="binutils-aarch64-linux-gnu"
+          fi
+          sudo apt-get install -y llvm-dev llvm clang g++ make python3 binutils $EXTRA_PKGS
+      - name: Build and test
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          BUILD_MODE: ${{ matrix.build }}
         run: |
-          SAN=$([ "${{ matrix.build }}" = "debug" ] && echo 1 || echo 0)
-          make -j$(nproc) CXX=${{ matrix.compiler }} BUILD=${{ matrix.build }} SANITIZE=$SAN test
+          SAN=$([ "$BUILD_MODE" = "debug" ] && echo 1 || echo 0)
+          make -j"$(nproc)" CXX="$COMPILER" BUILD="$BUILD_MODE" SANITIZE="$SAN" test
 
   macos:
-    runs-on: macos-latest
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          # Intel macOS runners remain available until Fall 2027 retirement
+          - os: macos-15-intel
+            arch: x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Install LLVM
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install llvm
-      - name: Build and test (Apple Silicon / Clang + LLVM)
+      - name: Build and test (Clang + LLVM)
         run: |
           LLVM_PREFIX=$(brew --prefix llvm)
           export PATH="$LLVM_PREFIX/bin:$PATH"
@@ -39,12 +105,16 @@ jobs:
           make -j"$JOBS" CXX=clang++ LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" BUILD=release SANITIZE=0 test
 
   windows:
+    name: Windows (x86_64 / CLANG64)
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -56,5 +126,5 @@ jobs:
             make
       - name: Build and test (Windows CLANG64 + LLVM)
         run: |
-          make -j$(nproc) CXX=clang++ PYTHON=python3 LLVM_CONFIG=llvm-config BUILD=debug SANITIZE=0 test
-          make -j$(nproc) CXX=clang++ PYTHON=python3 LLVM_CONFIG=llvm-config BUILD=release SANITIZE=0 test
+          make -j"$(nproc)" CXX=clang++ PYTHON=python3 LLVM_CONFIG=llvm-config BUILD=debug SANITIZE=0 test
+          make -j"$(nproc)" CXX=clang++ PYTHON=python3 LLVM_CONFIG=llvm-config BUILD=release SANITIZE=0 test

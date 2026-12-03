@@ -139,6 +139,27 @@ void init_sections_compat(StreamerT& streamer, const llvm::MCSubtargetInfo& sti)
     }
 }
 
+template <typename StreamerT>
+void emit_code_alignment_compat(StreamerT& streamer, llvm::Align align,
+                                const llvm::MCSubtargetInfo& sti) {
+    if constexpr (requires { streamer.emitCodeAlignment(align, sti); }) {
+        streamer.emitCodeAlignment(align, sti);
+    } else {
+        streamer.emitCodeAlignment(align, &sti);
+    }
+}
+
+template <typename FragT>
+uint32_t frag_current_size(const FragT* f) {
+    if constexpr (requires { f->getFixedSize(); }) {
+        return static_cast<uint32_t>(f->getFixedSize());
+    } else if constexpr (requires { f->getSize(); }) {
+        return static_cast<uint32_t>(f->getSize());
+    } else {
+        return static_cast<uint32_t>(f->getContents().size());
+    }
+}
+
 template <typename CtxT = llvm::MCContext>
 std::unique_ptr<CtxT> make_mc_context(const llvm::Triple& triple, const llvm::MCAsmInfo* mai,
                                       const llvm::MCRegisterInfo* mri,
@@ -158,9 +179,23 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
                              bool is_pcrel = false) {
     if constexpr (requires {
                       streamer.ensureHeadroom(len);
-                      streamer.addFixup(expr, fk, is_pcrel);
+                      streamer.getCurrentFragment()->appendFixups(
+                          llvm::ArrayRef<FixupT>{});
+                      FixupT::create(0u, expr, fk, is_pcrel);
                       streamer.appendContents(llvm::ArrayRef<char>{});
                   }) {
+        streamer.ensureHeadroom(len);
+        auto* f = streamer.getCurrentFragment();
+        uint32_t frag_off = frag_current_size(f);
+        streamer.appendContents(
+            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
+        FixupT fixup = FixupT::create(frag_off, expr, fk, is_pcrel);
+        f->appendFixups(llvm::ArrayRef<FixupT>(fixup));
+    } else if constexpr (requires {
+                             streamer.ensureHeadroom(len);
+                             streamer.addFixup(expr, fk, is_pcrel);
+                             streamer.appendContents(llvm::ArrayRef<char>{});
+                         }) {
         streamer.ensureHeadroom(len);
         streamer.addFixup(expr, fk, is_pcrel);
         streamer.appendContents(
@@ -173,16 +208,8 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
                          }) {
         streamer.ensureHeadroom(len);
         auto* f = streamer.getCurrentFragment();
-        f->addFixup(FixupT::create(static_cast<uint32_t>(f->getSize()), expr, fk, is_pcrel));
-        streamer.appendContents(
-            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
-    } else if constexpr (requires {
-                             streamer.ensureHeadroom(len);
-                             streamer.addFixup(expr, fk);
-                             streamer.appendContents(llvm::ArrayRef<char>{});
-                         }) {
-        streamer.ensureHeadroom(len);
-        streamer.addFixup(expr, fk);
+        uint32_t frag_off = frag_current_size(f);
+        f->addFixup(FixupT::create(frag_off, expr, fk, is_pcrel));
         streamer.appendContents(
             llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
     } else if constexpr (requires {
@@ -201,7 +228,8 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
                          }) {
         auto* df = streamer.getOrCreateDataFragment();
         uint32_t frag_off = static_cast<uint32_t>(df->getContents().size());
-        streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
+        streamer.MCObjectStreamer::emitBytes(
+            llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
         df->addFixup(FixupT::create(frag_off, expr, fk, is_pcrel));
     } else if constexpr (requires {
                              streamer.getOrCreateDataFragment()->getContents().append(
@@ -216,11 +244,22 @@ void emit_patched_insn_bytes(StreamerT& streamer, const uint8_t* insn_bytes, std
         df->getContents().append(reinterpret_cast<const char*>(insn_bytes),
                                  reinterpret_cast<const char*>(insn_bytes + len));
         df->getFixups().push_back(FixupT::create(frag_off, expr, fk));
+    } else if constexpr (requires {
+                             streamer.ensureHeadroom(len);
+                             streamer.addFixup(expr, fk);
+                             streamer.appendContents(llvm::ArrayRef<char>{});
+                         }) {
+        (void)is_pcrel;
+        streamer.ensureHeadroom(len);
+        streamer.addFixup(expr, fk);
+        streamer.appendContents(
+            llvm::ArrayRef<char>(reinterpret_cast<const char*>(insn_bytes), len));
     } else {
         (void)expr;
         (void)fk;
         (void)is_pcrel;
-        streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
+        streamer.MCObjectStreamer::emitBytes(
+            llvm::StringRef(reinterpret_cast<const char*>(insn_bytes), len));
     }
 }
 
@@ -272,6 +311,16 @@ std::optional<llvm::MCFixupKind> map_aarch64_fixup_kind(RelocType rt,
     }
 }
 
+void emit_raw_bytes(llvm::MCObjectStreamer& streamer, llvm::StringRef data, bool is_code) {
+    if (is_code) {
+        // Bypass target-specific data mapping hooks (e.g., AArch64ELFStreamer emitting `$d`
+        // inside `.text`) because these bytes are pre-encoded machine instructions.
+        streamer.MCObjectStreamer::emitBytes(data);
+    } else {
+        streamer.emitBytes(data);
+    }
+}
+
 // Emit a byte chunk with relocations portably across LLVM 18..23+.
 // Byte-replacing relocations (Abs64, Abs32, X86_PC32) use public MCStreamer::emitValue,
 // completely avoiding FK_PCRel_4 (removed in LLVM 21+). In-place AArch64 instruction
@@ -279,7 +328,8 @@ std::optional<llvm::MCFixupKind> map_aarch64_fixup_kind(RelocType rt,
 void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
                             const llvm::MCAsmBackend& mab, const ObjectFile& obj,
                             std::span<const uint8_t> bytes,
-                            std::span<const Relocation> relocs, uint64_t base_offset) {
+                            std::span<const Relocation> relocs, uint64_t base_offset,
+                            bool is_code = false) {
     if (bytes.empty()) return;
 
     std::vector<const Relocation*> active;
@@ -289,8 +339,9 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
         }
     }
     if (active.empty()) {
-        streamer.emitBytes(
-            llvm::StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        emit_raw_bytes(streamer,
+                       llvm::StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                       is_code);
         return;
     }
 
@@ -304,8 +355,10 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
         if (local_off < cursor) continue;
 
         if (local_off > cursor) {
-            streamer.emitBytes(llvm::StringRef(
-                reinterpret_cast<const char*>(bytes.data() + cursor), local_off - cursor));
+            emit_raw_bytes(streamer,
+                           llvm::StringRef(reinterpret_cast<const char*>(bytes.data() + cursor),
+                                           local_off - cursor),
+                           is_code);
             cursor = local_off;
         }
 
@@ -339,11 +392,18 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
                 if (local_off + 4 <= bytes.size()) {
                     if (obj.format == ObjectFormat::MachO64) {
                         // Mach-O disallows `(undef_sym - here)` subtraction; emit a native
-                        // 4-byte PC-relative fixup directly (MachOObjectWriter adds +4 to
-                        // the fixup value, so passing `add` = -4 yields exact 0x00000000).
-                        if (add != 0) {
+                        // 4-byte PC-relative fixup directly. `r.addend` uses the ELF/COFF
+                        // convention (-4 for x86-64 RIP = field + 4). LLVM <21's FK_PCRel_4
+                        // Mach-O writer adds +4 internally, whereas LLVM 21+'s FK_Data_4
+                        // (PCRel=true) writes the addend verbatim (so Mach-O needs add + 4).
+#if LLVM_VERSION_MAJOR < 21
+                        int64_t macho_add = add;
+#else
+                        int64_t macho_add = add + 4;
+#endif
+                        if (macho_add != 0) {
                             expr = llvm::MCBinaryExpr::createAdd(
-                                expr, llvm::MCConstantExpr::create(add, ctx), ctx);
+                                expr, llvm::MCConstantExpr::create(macho_add, ctx), ctx);
                         }
                         const uint8_t zeros[4] = {0, 0, 0, 0};
 #if LLVM_VERSION_MAJOR < 21
@@ -382,8 +442,11 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
                     if (fk.has_value()) {
                         emit_patched_insn_bytes(streamer, bytes.data() + local_off, 4, expr, *fk);
                     } else {
-                        streamer.emitBytes(llvm::StringRef(
-                            reinterpret_cast<const char*>(bytes.data() + local_off), 4));
+                        emit_raw_bytes(
+                            streamer,
+                            llvm::StringRef(
+                                reinterpret_cast<const char*>(bytes.data() + local_off), 4),
+                            is_code);
                     }
                     cursor = local_off + 4;
                 }
@@ -392,8 +455,10 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
     }
 
     if (cursor < bytes.size()) {
-        streamer.emitBytes(llvm::StringRef(
-            reinterpret_cast<const char*>(bytes.data() + cursor), bytes.size() - cursor));
+        emit_raw_bytes(streamer,
+                       llvm::StringRef(reinterpret_cast<const char*>(bytes.data() + cursor),
+                                       bytes.size() - cursor),
+                       is_code);
     }
 }
 
@@ -622,9 +687,15 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     streamer->switchSection(mofi->getTextSection());
     llvm::MCSymbol* text_start = ctx.createTempSymbol("text_start");
     streamer->emitLabel(text_start);
+    if (!obj.functions.empty() && obj.arch == gen::ArchKind::AArch64 &&
+        obj.format == ObjectFormat::ELF64) {
+        // ELF for ARM64 requires a `$x` mapping symbol so disassemblers decode `.text` as A64.
+        llvm::MCSymbol* map_x = ctx.getOrCreateSymbol("$x");
+        streamer->emitLabel(map_x);
+    }
 
     for (const auto& fn : obj.functions) {
-        streamer->emitValueToAlignment(llvm::Align(16));
+        emit_code_alignment_compat(*streamer, llvm::Align(16), *sti);
         llvm::MCSymbol* fsym = ctx.getOrCreateSymbol(mangle_symbol(obj, fn.name));
         if (fn.is_global) {
             streamer->emitSymbolAttribute(fsym, llvm::MCSA_Global);
@@ -736,7 +807,7 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
                 std::span<const uint8_t> slice{
                     obj.text_bytes.data() + fn.start_offset + a, static_cast<std::size_t>(b - a)};
                 emit_bytes_with_relocs(*streamer, ctx, *mab_ptr, obj, slice,
-                                       obj.text_relocs, fn.start_offset + a);
+                                       obj.text_relocs, fn.start_offset + a, /*is_code=*/true);
             }
         }
         emit_cfi_at(fn.size);
