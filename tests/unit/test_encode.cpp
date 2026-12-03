@@ -368,3 +368,55 @@ AW_TEST(encode, x86_64_optimal_branch_relaxation) {
     check_bwd(126, true);
     check_bwd(127, false);
 }
+
+// InstEffects consumed by the stack verifier: explicit memory writes, SP writeback on
+// pre/post-indexed AArch64 loads/stores, and SP adjustments by a register amount.
+AW_TEST(encode, effects_mem_write_and_stack_pointer_updates) {
+    using X = arch::X86_64;
+    using A = arch::AArch64;
+    namespace xr = gen::x86_64;
+    namespace ar = gen::aarch64;
+
+    mir::MemOp<X> xm;
+    xm.base = xr::Reg::RSP;
+    auto st = arch::x86_64::compute_effects(
+        make_inst<X>("mov", {xm, mir::PhysRegOp<X>{xr::Reg::RBX}}));
+    AW_CHECK(st.mem_write);
+    auto ld = arch::x86_64::compute_effects(
+        make_inst<X>("mov", {mir::PhysRegOp<X>{xr::Reg::RBX}, xm}));
+    AW_CHECK(!ld.mem_write);
+    auto lea = arch::x86_64::compute_effects(
+        make_inst<X>("lea", {mir::PhysRegOp<X>{xr::Reg::RAX}, xm}));
+    AW_CHECK(!lea.mem_write);
+
+    mir::MemOp<A> pre;
+    pre.base = ar::Reg::SP;
+    pre.disp = -16;
+    pre.pre_index = true;
+    auto stp = arch::aarch64::compute_effects(make_inst<A>(
+        "stp", {mir::PhysRegOp<A>{ar::Reg::X19}, mir::PhysRegOp<A>{ar::Reg::X20}, pre}));
+    AW_CHECK(stp.mem_write);
+    AW_CHECK_EQ(stp.stack_delta, -16);
+    auto str = arch::aarch64::compute_effects(
+        make_inst<A>("str", {mir::PhysRegOp<A>{ar::Reg::X19}, pre}));
+    AW_CHECK(str.mem_write);
+    AW_CHECK_EQ(str.stack_delta, -16);
+
+    mir::MemOp<A> post;
+    post.base = ar::Reg::SP;
+    post.disp = 16;
+    post.post_index = true;
+    auto ldr = arch::aarch64::compute_effects(
+        make_inst<A>("ldr", {mir::PhysRegOp<A>{ar::Reg::X19}, post}));
+    AW_CHECK(!ldr.mem_write);
+    AW_CHECK_EQ(ldr.stack_delta, 16);
+
+    auto sub_imm = arch::aarch64::compute_effects(make_inst<A>(
+        "sub", {mir::PhysRegOp<A>{ar::Reg::SP}, mir::PhysRegOp<A>{ar::Reg::SP}, mir::ImmOp{32, {}}}));
+    AW_CHECK_EQ(sub_imm.stack_delta, -32);
+    AW_CHECK(!sub_imm.stack_dynamic);
+    auto sub_reg = arch::aarch64::compute_effects(make_inst<A>(
+        "sub", {mir::PhysRegOp<A>{ar::Reg::SP}, mir::PhysRegOp<A>{ar::Reg::SP},
+                mir::PhysRegOp<A>{ar::Reg::X1}}));
+    AW_CHECK(sub_reg.stack_dynamic);
+}

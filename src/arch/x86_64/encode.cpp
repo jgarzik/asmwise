@@ -458,6 +458,7 @@ InstEffects compute_effects(const mir::MirInst<X86_64>& inst) {
                 [&](const mir::MemOp<X86_64>& m) {
                     if (m.base.has_value()) eff.reads |= X86_64::reg_unit_mask(*m.base);
                     if (m.index.has_value()) eff.reads |= X86_64::reg_unit_mask(*m.index);
+                    if (rw == gen::OpRW::Write || rw == gen::OpRW::ReadWrite) eff.mem_write = true;
                 },
                 [](const auto&) {});
         }

@@ -424,13 +424,21 @@ InstEffects compute_effects(const mir::MirInst<AArch64>& inst) {
             auto* d0 = std::get_if<mir::PhysRegOp<AArch64>>(&inst.ops[0]);
             auto* s1 = std::get_if<mir::PhysRegOp<AArch64>>(&inst.ops[1]);
             auto* im = std::get_if<mir::ImmOp>(&inst.ops[2]);
-            if (d0 && s1 && d0->reg == Reg::SP && s1->reg == Reg::SP && im && im->symbol.empty()) {
-                eff.stack_delta = static_cast<int32_t>(
-                    inst.mnemonic == "sub" ? -im->value : im->value);
+            if (d0 && s1 && d0->reg == Reg::SP && s1->reg == Reg::SP) {
+                if (im && im->symbol.empty()) {
+                    eff.stack_delta = static_cast<int32_t>(
+                        inst.mnemonic == "sub" ? -im->value : im->value);
+                } else {
+                    // `sub sp, sp, xN` / `add sp, sp, xN`: amount unknown statically.
+                    eff.stack_dynamic = true;
+                }
             }
         }
-        if ((inst.mnemonic == "stp" || inst.mnemonic == "ldp") && inst.ops.size() == 3) {
-            if (auto* m = std::get_if<mir::MemOp<AArch64>>(&inst.ops[2])) {
+        // Pre/post-indexed loads & stores with SP writeback move the stack pointer.
+        if (!inst.ops.empty() &&
+            (inst.mnemonic == "stp" || inst.mnemonic == "ldp" ||
+             inst.mnemonic == "str" || inst.mnemonic == "ldr")) {
+            if (auto* m = std::get_if<mir::MemOp<AArch64>>(&inst.ops[inst.ops.size() - 1])) {
                 if ((m->pre_index || m->post_index) && m->base.has_value() && *m->base == Reg::SP) {
                     eff.stack_delta = static_cast<int32_t>(m->disp);
                 }
@@ -452,6 +460,7 @@ InstEffects compute_effects(const mir::MirInst<AArch64>& inst) {
                 [&](const mir::MemOp<AArch64>& m) {
                     if (m.base.has_value()) eff.reads |= AArch64::reg_unit_mask(*m.base);
                     if (m.index.has_value()) eff.reads |= AArch64::reg_unit_mask(*m.index);
+                    if (rw == gen::OpRW::Write || rw == gen::OpRW::ReadWrite) eff.mem_write = true;
                 },
                 [](const auto&) {});
         }
