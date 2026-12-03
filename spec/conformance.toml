@@ -207,7 +207,7 @@ patterns = ["E0402"]
 
 [[rule]]
 id = "aw.stack.callee_saved"
-tests = ["tests/unit/test_verify.cpp", "tests/unit/test_regressions.cpp", "tests/unit/test_verify_stack.cpp", "tests/diagnostics/err_callee_saved_swap.aw"]
+tests = ["tests/unit/test_verify.cpp", "tests/unit/test_regressions.cpp", "tests/unit/test_verify_stack.cpp", "tests/unit/test_verify_stack_fuzz.cpp", "tests/diagnostics/err_callee_saved_swap.aw"]
 patterns = ["E0403", "bad_restore"]
 
 [[rule]]
