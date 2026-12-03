@@ -1,5 +1,6 @@
 #include "asm2aw/preprocess.hpp"
 #include "asm2aw/translator.hpp"
+#include "core/version.hpp"
 
 #include "abi_tables.hpp"
 
@@ -20,8 +21,6 @@
 #endif
 
 namespace {
-
-constexpr const char* kAsm2AwVersion = "asm2aw 0.1.0 (asmwise multi-syntax assembly translator)";
 
 bool stdin_is_tty() noexcept {
 #if defined(_WIN32)
@@ -209,7 +208,7 @@ int main(int argc, char** argv) {
             print_usage();
             return 0;
         } else if (arg == "-V" || arg == "--version") {
-            std::printf("%s\n", kAsm2AwVersion);
+            std::printf("%s\n", aw::kAsm2AwVersionBanner);
             return 0;
         } else if (arg == "--dialect" || arg.starts_with("--dialect=") || arg == "-x") {
             std::string_view val;

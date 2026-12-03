@@ -4,6 +4,7 @@
 #include "core/intern.hpp"
 #include "core/overloaded.hpp"
 #include "core/source.hpp"
+#include "core/version.hpp"
 #include "tests/test_harness.hpp"
 
 #include <string>
@@ -155,4 +156,13 @@ AW_TEST(core, overloaded_match) {
         [](int x) -> std::size_t { return static_cast<std::size_t>(x); },
         [](std::string_view s) -> std::size_t { return s.size(); });
     AW_CHECK_EQ(len, 6u);
+}
+
+AW_TEST(core, version_constants) {
+    AW_CHECK_EQ(kVersionMajor, 0);
+    AW_CHECK_EQ(kVersionMinor, 5);
+    AW_CHECK_EQ(kVersionPatch, 0);
+    AW_CHECK_EQ(kVersionString, std::string_view{"0.5.0"});
+    AW_CHECK(std::string_view{kAsmwiseVersionBanner}.starts_with("asmwise 0.5.0 "));
+    AW_CHECK(std::string_view{kAsm2AwVersionBanner}.starts_with("asm2aw 0.5.0 "));
 }

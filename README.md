@@ -4,7 +4,7 @@
 
 `asmwise` occupies the space between traditional assemblers (NASM, GAS) and systems languages (C, Rust, Zig). You retain complete, predictable authority over every physical register, stack slot, flag, and emitted machine instruction — while the assembler performs static verification across every control-flow path to eliminate stack corruption, register clobbers, field-width mismatches, unchecked error returns, resource leaks, and lock violations at assembly time.
 
-> **Status:** Complete v1 implementation (Phases 1–6) validated across x86-64 & aarch64 and ELF64 / Mach-O64 / PE-COFF64, including the multi-syntax [`asm2aw`](docs/ASM2AW.md) translator and GNU/macOS `as`-compatible CLI. Read the [Formal Language Specification](spec/SPEC.md) (Single Source of Truth), [User Guide](docs/USER_GUIDE.md), [`asm2aw` Guide](docs/ASM2AW.md), or [DESIGN.md](DESIGN.md).
+> **Version:** `0.5.0` · **Website:** [asmwise.io](https://asmwise.io) · **Status:** Complete v1 language & toolchain implementation (Phases 1–6) validated across x86-64 & aarch64 and ELF64 / Mach-O64 / PE-COFF64, including the multi-syntax [`asm2aw`](docs/ASM2AW.md) translator and GNU/macOS `as`-compatible CLI. Read the [Formal Language Specification](spec/SPEC.md) (Single Source of Truth), [User Guide](docs/USER_GUIDE.md), [`asm2aw` Guide](docs/ASM2AW.md), or [DESIGN.md](DESIGN.md).
 
 ---
 

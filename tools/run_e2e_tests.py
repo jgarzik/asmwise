@@ -126,6 +126,25 @@ def main() -> int:
     passed = 0
     failed = 0
 
+    # Verify CLI --version output matches the release version.
+    vr = run_cmd([args.bin, "--version"])
+    if vr.returncode != 0 or not vr.stdout.startswith("asmwise 0.5.0 "):
+        print(f"[E2E FAIL] {args.bin} --version unexpected output: rc={vr.returncode} out={vr.stdout!r} err={vr.stderr!r}",
+              file=sys.stderr)
+        failed += 1
+    else:
+        passed += 1
+
+    asm2aw_bin = Path(args.bin).with_name("asm2aw" + Path(args.bin).suffix)
+    if asm2aw_bin.is_file():
+        vr2 = run_cmd([str(asm2aw_bin), "--version"])
+        if vr2.returncode != 0 or not vr2.stdout.startswith("asm2aw 0.5.0 "):
+            print(f"[E2E FAIL] {asm2aw_bin} --version unexpected output: rc={vr2.returncode} out={vr2.stdout!r} err={vr2.stderr!r}",
+                  file=sys.stderr)
+            failed += 1
+        else:
+            passed += 1
+
     suites = [
         ("*_x86_64.aw", [
             ("x86_64-linux-elf", ".elf.o", "elf"),
