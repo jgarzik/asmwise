@@ -3,6 +3,7 @@
 #include "core/diag.hpp"
 #include "core/intern.hpp"
 #include "core/source.hpp"
+#include "driver/cli.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/loader.hpp"
 #include "frontend/parser.hpp"
@@ -1057,6 +1058,84 @@ inc_gas:
     auto pp_cyc = asm2aw::preprocess_source("%include \"cycle.inc\"\nnop\n",
                                             asm2aw::Dialect::NasmX86_64, nopts);
     AW_CHECK(pp_cyc.text.find("nop") != std::string_view::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
+AW_TEST(asm2aw, os_as_cli_flags_and_dropin_assembly) {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / "asmwise_as_cli_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "inc", ec);
+
+    auto run_argv = [](std::initializer_list<std::string> args) {
+        std::vector<std::string> storage(args);
+        std::vector<char*> ptrs;
+        ptrs.reserve(storage.size());
+        for (auto& s : storage) ptrs.push_back(s.data());
+        return driver::run_cli(static_cast<int>(ptrs.size()), ptrs.data());
+    };
+
+    // 1. Version & 32-bit rejection
+    AW_CHECK_EQ(run_argv({"asmwise", "--version"}), 0);
+    AW_CHECK_EQ(run_argv({"asmwise", "-V"}), 0);
+    AW_CHECK_EQ(run_argv({"asmwise", "--32"}), 2);
+    AW_CHECK_EQ(run_argv({"asmwise", "-arch", "i386"}), 2);
+
+    // 2. GNU `as` drop-in assembly of a `.S` file with standard OS `as` flags
+    {
+        std::ofstream h(tmp / "inc" / "mydefs.h");
+        h << "#define BONUS 5\n";
+        std::ofstream s(tmp / "hello.S");
+        s << "#include \"mydefs.h\"\n"
+             ".text\n"
+             ".globl add_vals\n"
+             "add_vals:\n"
+             "  movq %rdi, %rax\n"
+             "  addq $STEP, %rax\n"
+             "  addq $BONUS, %rax\n"
+             "  retq\n";
+    }
+    fs::path out_o = tmp / "hello.o";
+    int rc = run_argv({
+        "as", "--64", "-g", "--gdwarf-5", "--noexecstack", "-march=x86-64",
+        "-mtune=generic", "-Qy", "-L", "-f", "--defsym", "STEP=12",
+        "-I" + (tmp / "inc").string(),
+        "-o" + out_o.string(),
+        (tmp / "hello.S").string(),
+    });
+    AW_CHECK_EQ(rc, 0);
+    AW_CHECK(fs::is_regular_file(out_o, ec) && fs::file_size(out_o, ec) > 0);
+
+    // 3. Drop-in assembly of NASM `.nasm`, MASM `.asm`, and AArch64 `.s` (`-arch arm64`)
+    {
+        std::ofstream nf(tmp / "demo.nasm");
+        nf << "bits 64\nsection .text\nglobal n_fn\nn_fn:\n  mov rax, rdi\n  ret\n";
+        std::ofstream mf(tmp / "win.asm");
+        mf << "_TEXT SEGMENT 'CODE'\nPUBLIC w_fn\nw_fn PROC\n  mov rax, rcx\n  ret\nw_fn ENDP\n_TEXT ENDS\nEND\n";
+        std::ofstream af(tmp / "arm.s");
+        af << ".text\n.globl a_fn\na_fn:\n  add x0, x0, x1\n  ret\n";
+    }
+    AW_CHECK_EQ(run_argv({"asmwise", "-o", (tmp / "demo.o").string(), (tmp / "demo.nasm").string()}), 0);
+    AW_CHECK(fs::is_regular_file(tmp / "demo.o", ec) && fs::file_size(tmp / "demo.o", ec) > 0);
+
+    AW_CHECK_EQ(run_argv({"asmwise", "-o", (tmp / "win.obj").string(), (tmp / "win.asm").string()}), 0);
+    AW_CHECK(fs::is_regular_file(tmp / "win.obj", ec) && fs::file_size(tmp / "win.obj", ec) > 0);
+
+    AW_CHECK_EQ(run_argv({"asmwise", "-arch", "arm64", "-o", (tmp / "arm.o").string(),
+                          (tmp / "arm.s").string()}), 0);
+    AW_CHECK(fs::is_regular_file(tmp / "arm.o", ec) && fs::file_size(tmp / "arm.o", ec) > 0);
+
+    // 4. `--fatal-warnings` promotes W0001 partial-register warning to exit code 1; `-W` suppresses
+    {
+        std::ofstream wf(tmp / "warn.aw");
+        wf << "pub fn w() abi(sysv64) unchecked(all) {\n    mov al, 7\n    ret\n}\n";
+    }
+    AW_CHECK_EQ(run_argv({"asmwise", "--target=x86_64-linux-elf", "--fatal-warnings", "--check",
+                          (tmp / "warn.aw").string()}), 1);
+    AW_CHECK_EQ(run_argv({"asmwise", "--target=x86_64-linux-elf", "-W", "--check",
+                          (tmp / "warn.aw").string()}), 0);
 
     fs::remove_all(tmp, ec);
 }
