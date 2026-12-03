@@ -39,16 +39,25 @@ Complete practical guide for the **`asmwise`** assembler and the `.aw` assembly 
 ## 2. CLI Reference & Target Triples
 
 ```text
-Usage: asmwise [options] <input.aw>
+Usage: asmwise [options] <input.aw | input.s | -> [input2.s ...]
 ```
 
 | Flag | Description |
 | --- | --- |
-| `--target <triple>` | Target architecture, OS, and object format (defaults to host platform) |
-| `-o <file>` | Output object file path (defaults to `<input>.o`) |
-| `-I <dir>` | Add a module import search directory (repeatable) |
-| `-O1`, `--optimize` | Enable opt-in safe optimizer passes across the translation unit |
+| `--target <triple>` | Target architecture, OS, and object format (defaults to host platform; supports `--target=<triple>`) |
+| `-arch <arch>` | macOS `as`-style architecture override: `x86_64`, `arm64`, or `aarch64` (32-bit architectures are rejected) |
+| `--64` | Assemble 64-bit code (GNU `as` compatibility; `--32` / `--x32` are rejected with a clear error) |
+| `-o`, `--output <file>` | Output object file path (defaults to `<input>.o`, or `a.out` for stdin `-`, multi-file inputs, or when invoked via a symlink named `as`; supports `-o<file>` and `--output=<file>`) |
+| `-I`, `--include <dir>` | Add a module import and preprocessor include search directory (repeatable; supports `-I<dir>`, `--include=<dir>`) |
+| `-x`, `--dialect <d>` | Force translation of non-`.aw` assembly via `asm2aw` (`auto`, `gas-att`, `gas-intel`, `gas-aarch64`, `nasm`, `masm`, `armasm64`); auto-enabled for `.s`, `.S`, `.asm`, `.nasm`, `.yasm` inputs |
+| `-msyntax=att\|intel` | GAS syntax hint (`att` or `intel`) for translated inputs |
+| `--defsym SYM=VAL` | Define a preprocessor symbol/constant (GNU `as` compatibility; supports `--defsym=SYM=VAL`) |
+| `-DNAME[=VAL]`, `-UNAME` | Define or undefine preprocessor macros for translated inputs (bare `-D` is accepted as a GNU `as` no-op) |
+| `-O1`, `--optimize` | Enable opt-in safe optimizer passes across the translation unit (`-O0` disables) |
+| `-g`, `--gdwarf-2..5` | Emit DWARF v5, SEH, and compact unwind info (enabled by default; accepts `--gen-debug`, `-g1`..`-g3`) |
 | `-g0`, `--no-debug` | Disable DWARF v5, SEH, and compact unwind emission |
+| `-W`, `--no-warn` | Suppress assembler warnings (`--warn` re-enables) |
+| `--fatal-warnings` | Treat any assembler warning as a fatal error (exit code 1) |
 | `--check` | Parse, resolve, lower, and run all static verifiers without writing an object |
 | `--check-syntax` | Run lexer and parser syntax check only (no semantic resolution or imports) |
 | `--emit-asm` | Print lowered textual assembly listing to stdout |
@@ -57,7 +66,22 @@ Usage: asmwise [options] <input.aw>
 | `--dump-mir` | Print MIR instruction listing to stdout |
 | `--dump-cfg` | Print per-function CFG basic-block graph to stdout |
 | `--encode-hex <inst>` | Encode a single instruction for `--target` and print lowercase hex bytes |
+| `-v`, `-V`, `--version` | Print version information (`-v`/`-V` continue assembling if inputs are provided, matching GNU `as`) |
 | `-h`, `--help` | Display help message |
+
+### Drop-In OS `as` Compatibility & `asm2aw`
+
+`asmwise` accepts standard benign GNU/macOS `as` compatibility flags (`--noexecstack`, `--execstack`, `-march=*`, `-mcpu=*`, `-mtune=*`, `-L`, `-f`, `-R`, `-K`, `-Qy`/`-Qn`, `-n`, `-Z`, `--keep-locals`, `--compress-debug-sections*`, `-MD <file>`, `-macos_version_min`, listing `-a*`), reads stdin via `-` (or piped stdin), and transparently translates `.s`/`.S`/`.asm`/`.nasm`/`.yasm` files via `asm2aw` so `AS=asmwise` works as a drop-in 64-bit assembler.
+
+```bash
+# Assemble compiler output directly from stdin
+clang -O2 -S -o - foo.c | ./build/asmwise --64 --noexecstack -o foo.o -
+
+# Standalone translation to inspect/edit generated .aw source
+./build/asm2aw input.asm -o input.aw --stats
+```
+
+See [`docs/ASM2AW.md`](ASM2AW.md) for the complete `asm2aw` CLI reference, supported dialects (GAS AT&T/Intel/AArch64 across Linux/macOS/Windows, NASM/YASM, MASM/ML64, MSVC `armasm64`), preprocessor features, and benchmarks.
 
 ### Supported Target Triples
 
