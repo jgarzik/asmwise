@@ -1,3 +1,4 @@
+#include "asm2aw/preprocess.hpp"
 #include "asm2aw/translator.hpp"
 
 #include "aarch64_isa.hpp"
@@ -212,16 +213,23 @@ std::string_view normalize_arm_mnemonic(std::string_view raw_mn, bool& normalize
 
 class GasAArch64Parser final : public DialectParser {
 public:
-    void parse(std::string_view src, AsmModule& mod, const TranslateOptions& opts,
+    void parse(std::string_view raw_src, AsmModule& mod, const TranslateOptions& opts,
                TranslateStats& stats, std::vector<std::string>& warnings) override {
         mod.arch = Arch::AArch64;
         mod.detected_dialect = Dialect::GasAArch64;
 
+        auto pp = preprocess_source(raw_src, Dialect::GasAArch64, opts);
+        std::string_view src = pp.text;
+
+        constexpr std::size_t kNone = ~std::size_t{0};
         std::unordered_set<std::string_view> globals;
         std::unordered_set<std::string_view> func_syms;
         bool in_text = true;
+        std::string_view cur_data_sec = ".rodata";
+        bool cur_data_mut = false;
         bool in_block_comment = false;
-        AsmFunc* cur_fn = nullptr;
+        std::size_t cur_fn_idx = kNone;
+        std::size_t cur_data_idx = kNone;
         const bool keep_raw = opts.preserve_comments || opts.strict;
 
         std::string comment_scratch;
@@ -237,8 +245,17 @@ public:
             AsmFunc fn;
             fn.name = interned;
             fn.is_global = is_glob || globals.contains(interned);
+            cur_fn_idx = mod.functions.size();
             mod.functions.push_back(std::move(fn));
-            cur_fn = &mod.functions.back();
+        };
+
+        auto is_darwin_local = [](std::string_view lbl) noexcept {
+            if (lbl.size() >= 2 && lbl[0] == 'L' &&
+                (lbl[1] == 'B' || lbl[1] == '_' || is_digit(lbl[1]))) {
+                return true;
+            }
+            if (lbl.starts_with("Ltmp") || lbl.starts_with("l_")) return true;
+            return false;
         };
 
         std::size_t pos = 0;
@@ -272,8 +289,16 @@ public:
                     stmt = trim_ws(stmt.substr(colon + 1));
 
                     if (!in_text) {
-                        if (!lbl.empty() && lbl.front() != '.' && !is_all_digits(lbl)) {
-                            mod.data_symbols.push_back(mod.intern(lbl));
+                        if (!lbl.empty() && !is_all_digits(lbl) && is_valid_asm_symbol(lbl)) {
+                            std::string_view ilbl = mod.intern(lbl);
+                            mod.data_symbols.push_back(ilbl);
+                            AsmDataItem di;
+                            di.name = ilbl;
+                            di.section = cur_data_sec;
+                            di.is_mut = cur_data_mut;
+                            di.is_global = globals.contains(ilbl);
+                            cur_data_idx = mod.data_items.size();
+                            mod.data_items.push_back(std::move(di));
                         }
                         continue;
                     }
@@ -281,29 +306,28 @@ public:
                     if (is_all_digits(lbl)) {
                         uint32_t num_id = 0;
                         if (parse_u32_strict(lbl, num_id)) {
-                            if (!cur_fn) ensure_fn("_asm_entry", false);
+                            if (cur_fn_idx == kNone) ensure_fn("_asm_entry", false);
                             AsmLabel al;
                             al.is_numeric = true;
                             al.num_id = num_id;
-                            cur_fn->items.push_back(AsmItem{al});
+                            mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
                             ++stats.labels_emitted;
                         }
-                    } else if (lbl.front() == '.' || (lbl.size() >= 2 && lbl[0] == 'L' &&
-                                                      (lbl[1] == 'B' || lbl[1] == '_' || is_digit(lbl[1])))) {
-                        if (!cur_fn) ensure_fn("_asm_entry", false);
+                    } else if (lbl.front() == '.' || is_darwin_local(lbl)) {
+                        if (cur_fn_idx == kNone) ensure_fn("_asm_entry", false);
                         AsmLabel al;
                         al.name = mod.intern(lbl);
-                        cur_fn->items.push_back(AsmItem{al});
+                        mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
                         ++stats.labels_emitted;
                     } else {
                         std::string_view ilbl = mod.intern(lbl);
-                        bool start_new = (!cur_fn) || globals.contains(ilbl) || func_syms.contains(ilbl);
+                        bool start_new = (cur_fn_idx == kNone) || globals.contains(ilbl) || func_syms.contains(ilbl);
                         if (start_new) {
                             ensure_fn(ilbl, globals.contains(ilbl));
                         } else {
                             AsmLabel al;
                             al.name = ilbl;
-                            cur_fn->items.push_back(AsmItem{al});
+                            mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
                             ++stats.labels_emitted;
                         }
                     }
@@ -322,13 +346,66 @@ public:
 
                     if (dir == ".text") {
                         in_text = true;
-                    } else if (dir == ".data" || dir == ".rodata" || dir == ".bss") {
+                        cur_data_idx = kNone;
+                    } else if (dir == ".data") {
                         in_text = false;
+                        cur_data_sec = ".data";
+                        cur_data_mut = true;
+                        cur_data_idx = kNone;
+                    } else if (dir == ".rodata" || dir == ".const" || dir == ".cstring") {
+                        if (dir == ".const" || dir == ".cstring") mod.detected_os = TargetOs::MacOS;
+                        in_text = false;
+                        cur_data_sec = ".rodata";
+                        cur_data_mut = false;
+                        cur_data_idx = kNone;
+                    } else if (dir == ".bss") {
+                        in_text = false;
+                        cur_data_sec = ".bss";
+                        cur_data_mut = true;
+                        cur_data_idx = kNone;
                     } else if (dir == ".section") {
                         std::string arg_lo = to_lower_ascii(arg);
-                        in_text = (arg_lo.find(".text") != std::string::npos ||
-                                   arg_lo.find("__text") != std::string::npos);
-                    } else if (dir == ".globl" || dir == ".global") {
+                        if (arg_lo.find("__text") != std::string::npos ||
+                            arg_lo.find("__data") != std::string::npos ||
+                            arg_lo.find("__const") != std::string::npos) {
+                            mod.detected_os = TargetOs::MacOS;
+                        }
+                        if (arg_lo.find(".text") != std::string::npos ||
+                            arg_lo.find("__text,__text") != std::string::npos) {
+                            in_text = true;
+                            cur_data_idx = kNone;
+                        } else {
+                            in_text = false;
+                            cur_data_idx = kNone;
+                            if (arg_lo.find(".bss") != std::string::npos ||
+                                arg_lo.find("__bss") != std::string::npos) {
+                                cur_data_sec = ".bss";
+                                cur_data_mut = true;
+                            } else if (arg_lo.find(".rodata") != std::string::npos ||
+                                       arg_lo.find(".rdata") != std::string::npos ||
+                                       arg_lo.find("__const") != std::string::npos ||
+                                       arg_lo.find("__cstring") != std::string::npos ||
+                                       arg_lo.find("__literal") != std::string::npos) {
+                                cur_data_sec = ".rodata";
+                                cur_data_mut = false;
+                            } else {
+                                cur_data_sec = ".data";
+                                cur_data_mut = true;
+                            }
+                        }
+                    } else if (dir == ".subsections_via_symbols" || dir == ".build_version" ||
+                               dir == ".alt_entry" || dir == ".no_dead_strip") {
+                        mod.detected_os = TargetOs::MacOS;
+                    } else if (dir == ".def" || dir == ".seh_proc" || dir == ".seh_endproc" ||
+                               dir == ".seh_save_fplr_x" || dir == ".seh_endprologue") {
+                        mod.detected_os = TargetOs::Windows;
+                        if (dir == ".def" && !arg.empty()) {
+                            auto dsp = arg.find_first_of(" \t,;");
+                            std::string_view dsym = (dsp == std::string_view::npos) ? arg : arg.substr(0, dsp);
+                            if (is_valid_asm_symbol(dsym)) func_syms.insert(mod.intern(dsym));
+                        }
+                    } else if (dir == ".globl" || dir == ".global" || dir == ".private_extern") {
+                        if (dir == ".private_extern") mod.detected_os = TargetOs::MacOS;
                         split_ops(arg, raw_ops);
                         for (auto sym : raw_ops) {
                             sym = trim_ws(sym);
@@ -338,6 +415,9 @@ public:
                                 for (auto& f : mod.functions) {
                                     if (f.name == isym) f.is_global = true;
                                 }
+                                for (auto& d_item : mod.data_items) {
+                                    if (d_item.name == isym) d_item.is_global = true;
+                                }
                             }
                         }
                     } else if (dir == ".type") {
@@ -346,13 +426,18 @@ public:
                             to_lower_ascii(raw_ops[1]).find("function") != std::string::npos) {
                             func_syms.insert(mod.intern(raw_ops[0]));
                         }
+                    } else if (!in_text || dir == ".comm" || dir == ".lcomm" || dir == ".zerofill") {
+                        if (handle_gas_data_directive(dir, arg, cur_data_idx, mod, pp.consts)) {
+                            continue;
+                        }
                     }
                     ++stats.directives_skipped;
                     continue;
                 }
 
                 if (!in_text) continue;
-                if (!cur_fn) ensure_fn("_asm_entry", false);
+                if (cur_fn_idx == kNone) ensure_fn("_asm_entry", false);
+                auto& cur_fn = mod.functions[cur_fn_idx];
 
                 auto sp = stmt.find_first_of(" \t");
                 std::string_view raw_mn = (sp == std::string_view::npos) ? stmt : stmt.substr(0, sp);
@@ -366,13 +451,13 @@ public:
                 if (inst.mnemonic == "dmb" && lower_short(rest, rbuf) == "ish") {
                     inst.mnemonic = "dmb_ish";
                     inst.normalized = true;
-                    cur_fn->items.push_back(AsmItem{inst});
+                    cur_fn.items.push_back(AsmItem{inst});
                     continue;
                 }
                 if (inst.mnemonic == "dsb" && lower_short(rest, rbuf) == "sy") {
                     inst.mnemonic = "dsb_sy";
                     inst.normalized = true;
-                    cur_fn->items.push_back(AsmItem{inst});
+                    cur_fn.items.push_back(AsmItem{inst});
                     continue;
                 }
 
@@ -414,7 +499,8 @@ public:
                             auto off_s = trim_ws(mem_parts[1]);
                             if (!off_s.empty() && off_s.front() == '#') off_s = trim_ws(off_s.substr(1));
                             int64_t d = 0;
-                            if (!parse_int_literal(off_s, d)) {
+                            if (!parse_int_literal(off_s, d) &&
+                                !eval_const_expr(off_s, pp.consts, ExprSyntax::Gas, d)) {
                                 ok = false; err = "register/complex offset unsupported"; break;
                             }
                             mem.disp = d;
@@ -423,7 +509,9 @@ public:
                             auto next_op = trim_ws(raw_ops[oi + 1]);
                             if (!next_op.empty() && next_op.front() == '#') {
                                 int64_t pd = 0;
-                                if (parse_int_literal(trim_ws(next_op.substr(1)), pd)) {
+                                auto ps = trim_ws(next_op.substr(1));
+                                if (parse_int_literal(ps, pd) ||
+                                    eval_const_expr(ps, pp.consts, ExprSyntax::Gas, pd)) {
                                     mem.post_index = true;
                                     mem.post_imm = pd;
                                     mem.disp = pd;
@@ -457,11 +545,33 @@ public:
                     if (rop.front() == '#') {
                         auto im_s = trim_ws(rop.substr(1));
                         int64_t iv = 0;
-                        if (parse_int_literal(im_s, iv)) {
+                        if (parse_int_literal(im_s, iv) ||
+                            eval_const_expr(im_s, pp.consts, ExprSyntax::Gas, iv)) {
                             inst.ops.push_back(ImmOp{iv, {}, true});
                             continue;
                         }
                         ok = false; err = "unsupported immediate expression"; break;
+                    }
+                    // Apple Darwin `@PAGE` / `@PAGEOFF` / `@GOTPAGE` relocations
+                    if (auto at = rop.find('@'); at != std::string_view::npos) {
+                        std::string_view sym = trim_ws(rop.substr(0, at));
+                        std::string_view mod_s = trim_ws(rop.substr(at + 1));
+                        char mbuf[64];
+                        std::string_view mod_lo = lower_short(mod_s, mbuf);
+                        if (mod_lo == "page" && is_valid_asm_symbol(sym)) {
+                            mod.detected_os = TargetOs::MacOS;
+                            LabelOp lop;
+                            lop.name = mod.intern(sym);
+                            lop.is_local = (sym.front() == '.');
+                            inst.ops.push_back(lop);
+                            continue;
+                        }
+                        if (mod_lo == "pageoff" && is_valid_asm_symbol(sym)) {
+                            mod.detected_os = TargetOs::MacOS;
+                            inst.ops.push_back(ImmOp{0, mod.intern(sym), false});
+                            continue;
+                        }
+                        ok = false; err = "unsupported AArch64 relocation modifier"; break;
                     }
                     if (rop.starts_with(":lo12:")) {
                         auto sym = trim_ws(rop.substr(6));
@@ -514,7 +624,8 @@ public:
                     }
 
                     int64_t iv = 0;
-                    if (parse_int_literal(rop, iv)) {
+                    if (parse_int_literal(rop, iv) ||
+                        eval_const_expr(rop, pp.consts, ExprSyntax::Gas, iv)) {
                         inst.ops.push_back(ImmOp{iv, {}, true});
                         continue;
                     }
@@ -536,7 +647,7 @@ public:
                     inst.skip_reason = err;
                 }
 
-                cur_fn->items.push_back(AsmItem{inst});
+                cur_fn.items.push_back(AsmItem{inst});
             }
         }
         (void)warnings;

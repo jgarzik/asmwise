@@ -1,3 +1,4 @@
+#include "asm2aw/preprocess.hpp"
 #include "asm2aw/translator.hpp"
 
 #include "aarch64_isa.hpp"
@@ -25,6 +26,241 @@ void append_u64(std::string& dst, uint64_t v) {
     char buf[32];
     auto r = std::to_chars(buf, buf + sizeof(buf), v);
     dst.append(buf, static_cast<std::size_t>(r.ptr - buf));
+}
+
+void append_le_uint(std::vector<uint8_t>& out, uint64_t val, std::size_t width_bytes) {
+    for (std::size_t i = 0; i < width_bytes; ++i) {
+        out.push_back(static_cast<uint8_t>((val >> (i * 8u)) & 0xFFu));
+    }
+}
+
+bool parse_quoted_bytes(std::string_view lit, std::vector<uint8_t>& out) {
+    lit = trim_ws(lit);
+    if (lit.size() < 2) return false;
+    char q = lit.front();
+    if ((q != '"' && q != '\'') || lit.back() != q) return false;
+    std::string_view body = lit.substr(1, lit.size() - 2);
+    for (std::size_t i = 0; i < body.size(); ++i) {
+        char c = body[i];
+        if (q == '"' && c == '\\' && i + 1 < body.size()) {
+            char n = body[++i];
+            switch (n) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case '\\': out.push_back('\\'); break;
+                case '"': out.push_back('"'); break;
+                case '\'': out.push_back('\''); break;
+                case 'x': {
+                    auto hv = [](char ch) -> int {
+                        if (ch >= '0' && ch <= '9') return ch - '0';
+                        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+                        if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+                        return -1;
+                    };
+                    uint8_t b = 0;
+                    int digits = 0;
+                    while (digits < 2 && i + 1 < body.size()) {
+                        int d = hv(body[i + 1]);
+                        if (d < 0) break;
+                        b = static_cast<uint8_t>((b << 4) | static_cast<uint8_t>(d));
+                        ++i;
+                        ++digits;
+                    }
+                    out.push_back(b);
+                    break;
+                }
+                default:
+                    if (n >= '0' && n <= '7') {
+                        uint8_t b = static_cast<uint8_t>(n - '0');
+                        for (int k = 0; k < 2 && i + 1 < body.size() && body[i + 1] >= '0' && body[i + 1] <= '7'; ++k) {
+                            b = static_cast<uint8_t>((b << 3) | static_cast<uint8_t>(body[++i] - '0'));
+                        }
+                        out.push_back(b);
+                    } else {
+                        out.push_back(static_cast<uint8_t>(n));
+                    }
+                    break;
+            }
+        } else {
+            out.push_back(static_cast<uint8_t>(c));
+        }
+    }
+    return true;
+}
+
+bool handle_gas_data_directive(std::string_view dir_lower, std::string_view arg,
+                               std::size_t cur_data_idx, AsmModule& mod,
+                               const StringMap<int64_t>& consts) {
+    // `.comm sym, size[, align]` / `.lcomm sym, size[, align]` / `.zerofill __DATA,__bss,sym,size[,align]`
+    auto split_csv = [](std::string_view s) {
+        std::vector<std::string_view> out;
+        int paren = 0;
+        bool in_str = false;
+        std::size_t st = 0;
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            char c = s[i];
+            if (in_str) {
+                if (c == '\\' && i + 1 < s.size()) ++i;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') in_str = true;
+            else if (c == '(') ++paren;
+            else if (c == ')') { if (paren > 0) --paren; }
+            else if (c == ',' && paren == 0) {
+                out.push_back(trim_ws(s.substr(st, i - st)));
+                st = i + 1;
+            }
+        }
+        auto tail = trim_ws(s.substr(st));
+        if (!tail.empty()) out.push_back(tail);
+        return out;
+    };
+
+    if (dir_lower == ".comm" || dir_lower == ".lcomm") {
+        auto parts = split_csv(arg);
+        if (parts.size() >= 2 && is_valid_asm_symbol(parts[0])) {
+            int64_t sz = 0;
+            if (eval_const_expr(parts[1], consts, ExprSyntax::Gas, sz) && sz > 0) {
+                AsmDataItem di;
+                di.name = mod.intern(parts[0]);
+                di.section = ".bss";
+                di.is_mut = true;
+                di.is_global = (dir_lower == ".comm");
+                di.zero_bytes = static_cast<uint64_t>(sz);
+                mod.data_items.push_back(std::move(di));
+            }
+        }
+        return true;
+    }
+    if (dir_lower == ".zerofill") {
+        mod.detected_os = TargetOs::MacOS;
+        auto parts = split_csv(arg);
+        if (parts.size() >= 4 && is_valid_asm_symbol(parts[2])) {
+            int64_t sz = 0;
+            if (eval_const_expr(parts[3], consts, ExprSyntax::Gas, sz) && sz > 0) {
+                AsmDataItem di;
+                di.name = mod.intern(parts[2]);
+                di.section = ".bss";
+                di.is_mut = true;
+                di.zero_bytes = static_cast<uint64_t>(sz);
+                mod.data_items.push_back(std::move(di));
+            }
+        }
+        return true;
+    }
+
+    if (cur_data_idx >= mod.data_items.size()) return false;
+    AsmDataItem& di = mod.data_items[cur_data_idx];
+    constexpr std::size_t kMaxDataBuf = 65536;
+
+    auto flush_pending_zeros = [&]() {
+        if (di.zero_bytes > 0) {
+            if (di.bytes.size() + di.zero_bytes <= kMaxDataBuf) {
+                di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(di.zero_bytes), 0u);
+                di.zero_bytes = 0;
+            }
+        }
+    };
+
+    std::size_t int_w = 0;
+    if (dir_lower == ".byte") int_w = 1;
+    else if (dir_lower == ".2byte" || dir_lower == ".short" || dir_lower == ".word" || dir_lower == ".hword") int_w = 2;
+    else if (dir_lower == ".4byte" || dir_lower == ".long" || dir_lower == ".int") int_w = 4;
+    else if (dir_lower == ".8byte" || dir_lower == ".quad" || dir_lower == ".xword") int_w = 8;
+
+    if (int_w > 0) {
+        auto parts = split_csv(arg);
+        for (auto p : parts) {
+            int64_t iv = 0;
+            bool ok = parse_int_literal(p, iv) || eval_const_expr(p, consts, ExprSyntax::Gas, iv);
+            if (ok && iv == 0 && di.bytes.empty()) {
+                di.zero_bytes += int_w;
+            } else {
+                flush_pending_zeros();
+                if (di.bytes.size() + int_w <= kMaxDataBuf) {
+                    append_le_uint(di.bytes, ok ? static_cast<uint64_t>(iv) : 0u, int_w);
+                } else {
+                    di.zero_bytes += int_w;
+                }
+            }
+        }
+        return true;
+    }
+
+    if (dir_lower == ".ascii" || dir_lower == ".asciz" || dir_lower == ".string") {
+        auto parts = split_csv(arg);
+        for (auto p : parts) {
+            flush_pending_zeros();
+            if (di.bytes.size() < kMaxDataBuf) {
+                std::size_t before = di.bytes.size();
+                if (parse_quoted_bytes(p, di.bytes)) {
+                    if (dir_lower != ".ascii") di.bytes.push_back(0u);
+                    if (di.bytes.size() > kMaxDataBuf) {
+                        uint64_t extra = static_cast<uint64_t>(di.bytes.size() - before);
+                        di.bytes.resize(before);
+                        di.zero_bytes += extra;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (dir_lower == ".zero" || dir_lower == ".space" || dir_lower == ".skip") {
+        auto parts = split_csv(arg);
+        if (!parts.empty()) {
+            int64_t count = 0;
+            int64_t fill = 0;
+            if (eval_const_expr(parts[0], consts, ExprSyntax::Gas, count) && count > 0) {
+                if (parts.size() >= 2) (void)eval_const_expr(parts[1], consts, ExprSyntax::Gas, fill);
+                if (fill == 0) {
+                    di.zero_bytes += static_cast<uint64_t>(count);
+                } else {
+                    flush_pending_zeros();
+                    if (di.bytes.size() + static_cast<std::size_t>(count) <= kMaxDataBuf) {
+                        di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(count),
+                                        static_cast<uint8_t>(fill & 0xFF));
+                    } else {
+                        di.zero_bytes += static_cast<uint64_t>(count);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (dir_lower == ".fill") {
+        auto parts = split_csv(arg);
+        if (!parts.empty()) {
+            int64_t rep = 0, sz = 1, val = 0;
+            if (eval_const_expr(parts[0], consts, ExprSyntax::Gas, rep) && rep > 0) {
+                if (parts.size() >= 2) (void)eval_const_expr(parts[1], consts, ExprSyntax::Gas, sz);
+                if (parts.size() >= 3) (void)eval_const_expr(parts[2], consts, ExprSyntax::Gas, val);
+                if (sz > 0 && sz <= 8) {
+                    uint64_t total = static_cast<uint64_t>(rep) * static_cast<uint64_t>(sz);
+                    if (val == 0) {
+                        di.zero_bytes += total;
+                    } else {
+                        flush_pending_zeros();
+                        if (di.bytes.size() + total <= kMaxDataBuf) {
+                            for (int64_t k = 0; k < rep; ++k) {
+                                append_le_uint(di.bytes, static_cast<uint64_t>(val),
+                                               static_cast<std::size_t>(sz));
+                            }
+                        } else {
+                            di.zero_bytes += total;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 std::string_view trim_ws(std::string_view s) noexcept {
@@ -663,10 +899,25 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
         fn.name = interned;
     }
 
-    // Deduplicate and sanitize real translated data items
+    // Deduplicate and sanitize real translated data items (skip empty 0-byte items)
     std::unordered_map<std::string_view, std::string_view> data_sym_map;
     data_sym_map.reserve(mod.data_items.size() * 2 + 32);
+    {
+        std::size_t write_idx = 0;
+        for (std::size_t ri = 0; ri < mod.data_items.size(); ++ri) {
+            auto& di = mod.data_items[ri];
+            if (di.bytes.empty() && di.zero_bytes == 0) continue;
+            if (write_idx != ri) mod.data_items[write_idx] = std::move(di);
+            ++write_idx;
+        }
+        mod.data_items.resize(write_idx);
+    }
     for (auto& di : mod.data_items) {
+        if (auto it = data_sym_map.find(di.name); it != data_sym_map.end()) {
+            di.bytes.clear();
+            di.zero_bytes = 0;
+            continue;
+        }
         std::string base = sanitize_ident(di.name);
         std::string unique = base;
         uint32_t k = 1;
@@ -872,7 +1123,7 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
     constexpr std::size_t kMaxLiteralBytes = 65536;
     for (const auto& di : mod.data_items) {
         uint64_t total_sz = static_cast<uint64_t>(di.bytes.size()) + di.zero_bytes;
-        if (total_sz == 0) total_sz = 1;
+        if (total_sz == 0) continue;
         ++res.stats.data_items_emitted;
         if (di.is_global) out.append("pub ");
         out.append(di.is_mut ? "static mut " : "static ");

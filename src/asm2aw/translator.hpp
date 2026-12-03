@@ -1,6 +1,7 @@
 #pragma once
 
 #include "asm2aw/ir.hpp"
+#include "core/intern.hpp"
 
 #include <memory>
 #include <span>
@@ -27,6 +28,11 @@ namespace aw::asm2aw {
 [[nodiscard]] std::string_view trim_ws(std::string_view s) noexcept;
 void append_i64(std::string& dst, int64_t v);
 void append_u64(std::string& dst, uint64_t v);
+void append_le_uint(std::vector<uint8_t>& out, uint64_t val, std::size_t width_bytes);
+bool parse_quoted_bytes(std::string_view lit, std::vector<uint8_t>& out);
+bool handle_gas_data_directive(std::string_view dir_lower, std::string_view arg,
+                               std::size_t cur_data_idx, AsmModule& mod,
+                               const StringMap<int64_t>& consts);
 
 // Translate one or more assembly source buffers into valid asmwise (.aw) source text.
 [[nodiscard]] TranslateResult translate(std::string_view src, const TranslateOptions& opts = {});

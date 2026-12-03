@@ -1,3 +1,4 @@
+#include "asm2aw/preprocess.hpp"
 #include "asm2aw/translator.hpp"
 
 #include "x86_64_isa.hpp"
@@ -218,6 +219,7 @@ bool is_branch_mnemonic(std::string_view m) noexcept {
 }
 
 bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& mod,
+                       const StringMap<int64_t>& consts,
                        std::vector<std::string_view>& mem_parts, AsmOperand& out,
                        std::string_view& err) {
     raw = trim_ws(raw);
@@ -254,7 +256,7 @@ bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& m
     if (raw.front() == '$') {
         auto imm_s = trim_ws(raw.substr(1));
         int64_t val = 0;
-        if (parse_int_literal(imm_s, val)) {
+        if (parse_int_literal(imm_s, val) || eval_const_expr(imm_s, consts, ExprSyntax::Gas, val)) {
             out = ImmOp{val, {}, false};
             return true;
         }
@@ -278,7 +280,8 @@ bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& m
         auto disp_part = trim_ws(raw.substr(0, lparen));
         if (!disp_part.empty()) {
             int64_t d = 0;
-            if (parse_int_literal(disp_part, d)) {
+            if (parse_int_literal(disp_part, d) ||
+                eval_const_expr(disp_part, consts, ExprSyntax::Gas, d)) {
                 mem.disp = d;
             } else {
                 if (disp_part.find("@GOT") != std::string_view::npos ||
@@ -418,6 +421,7 @@ bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& m
 }
 
 bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule& mod,
+                         const StringMap<int64_t>& consts,
                          AsmOperand& out, std::string_view& err) {
     raw = trim_ws(raw);
     if (raw.empty()) {
@@ -531,7 +535,7 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
             }
 
             int64_t iv = 0;
-            if (parse_int_literal(term, iv)) {
+            if (parse_int_literal(term, iv) || eval_const_expr(term, consts, ExprSyntax::Gas, iv)) {
                 uint64_t uiv = static_cast<uint64_t>(iv);
                 disp_u = (sign < 0) ? (disp_u - uiv) : (disp_u + uiv);
                 sign = 1;
@@ -592,7 +596,7 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
     }
 
     int64_t iv = 0;
-    if (parse_int_literal(rest, iv)) {
+    if (parse_int_literal(rest, iv) || eval_const_expr(rest, consts, ExprSyntax::Gas, iv)) {
         out = ImmOp{iv, {}, false};
         return true;
     }
@@ -742,16 +746,24 @@ class GasX86_64Parser final : public DialectParser {
 public:
     explicit GasX86_64Parser(bool intel_default) : intel_mode_(intel_default) {}
 
-    void parse(std::string_view src, AsmModule& mod, const TranslateOptions& opts,
+    void parse(std::string_view raw_src, AsmModule& mod, const TranslateOptions& opts,
                TranslateStats& stats, std::vector<std::string>& warnings) override {
+        Dialect d = intel_mode_ ? Dialect::GasIntelX86_64 : Dialect::GasAttX86_64;
         mod.arch = Arch::X86_64;
-        mod.detected_dialect = intel_mode_ ? Dialect::GasIntelX86_64 : Dialect::GasAttX86_64;
+        mod.detected_dialect = d;
 
+        auto pp = preprocess_source(raw_src, d, opts);
+        std::string_view src = pp.text;
+
+        constexpr std::size_t kNone = ~std::size_t{0};
         std::unordered_set<std::string_view> globals;
         std::unordered_set<std::string_view> func_syms;
         bool in_text = true;
+        std::string_view cur_data_sec = ".rodata";
+        bool cur_data_mut = false;
         bool in_block_comment = false;
-        AsmFunc* cur_fn = nullptr;
+        std::size_t cur_fn_idx = kNone;
+        std::size_t cur_data_idx = kNone;
         const bool keep_raw = opts.preserve_comments || opts.strict;
 
         std::string comment_scratch;
@@ -767,8 +779,17 @@ public:
             AsmFunc fn;
             fn.name = interned;
             fn.is_global = is_glob || globals.contains(interned);
+            cur_fn_idx = mod.functions.size();
             mod.functions.push_back(std::move(fn));
-            cur_fn = &mod.functions.back();
+        };
+
+        auto is_darwin_local = [](std::string_view lbl) noexcept {
+            if (lbl.size() >= 2 && lbl[0] == 'L' &&
+                (lbl[1] == 'B' || lbl[1] == '_' || is_digit(lbl[1]))) {
+                return true;
+            }
+            if (lbl.starts_with("Ltmp") || lbl.starts_with("l_")) return true;
+            return false;
         };
 
         std::size_t pos = 0;
@@ -802,8 +823,16 @@ public:
                     stmt = trim_ws(stmt.substr(colon + 1));
 
                     if (!in_text) {
-                        if (!lbl.empty() && lbl.front() != '.' && !is_all_digits(lbl)) {
-                            mod.data_symbols.push_back(mod.intern(lbl));
+                        if (!lbl.empty() && !is_all_digits(lbl) && is_valid_asm_symbol(lbl)) {
+                            std::string_view ilbl = mod.intern(lbl);
+                            mod.data_symbols.push_back(ilbl);
+                            AsmDataItem di;
+                            di.name = ilbl;
+                            di.section = cur_data_sec;
+                            di.is_mut = cur_data_mut;
+                            di.is_global = globals.contains(ilbl);
+                            cur_data_idx = mod.data_items.size();
+                            mod.data_items.push_back(std::move(di));
                         }
                         continue;
                     }
@@ -811,29 +840,28 @@ public:
                     if (is_all_digits(lbl)) {
                         uint32_t num_id = 0;
                         if (parse_u32_strict(lbl, num_id)) {
-                            if (!cur_fn) ensure_fn("_asm_entry", false);
+                            if (cur_fn_idx == kNone) ensure_fn("_asm_entry", false);
                             AsmLabel al;
                             al.is_numeric = true;
                             al.num_id = num_id;
-                            cur_fn->items.push_back(AsmItem{al});
+                            mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
                             ++stats.labels_emitted;
                         }
-                    } else if (lbl.front() == '.' || (lbl.size() >= 2 && lbl[0] == 'L' &&
-                                                      (lbl[1] == 'B' || lbl[1] == '_' || is_digit(lbl[1])))) {
-                        if (!cur_fn) ensure_fn("_asm_entry", false);
+                    } else if (lbl.front() == '.' || is_darwin_local(lbl)) {
+                        if (cur_fn_idx == kNone) ensure_fn("_asm_entry", false);
                         AsmLabel al;
                         al.name = mod.intern(lbl);
-                        cur_fn->items.push_back(AsmItem{al});
+                        mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
                         ++stats.labels_emitted;
                     } else {
                         std::string_view ilbl = mod.intern(lbl);
-                        bool start_new = (!cur_fn) || globals.contains(ilbl) || func_syms.contains(ilbl);
+                        bool start_new = (cur_fn_idx == kNone) || globals.contains(ilbl) || func_syms.contains(ilbl);
                         if (start_new) {
                             ensure_fn(ilbl, globals.contains(ilbl));
                         } else {
                             AsmLabel al;
                             al.name = ilbl;
-                            cur_fn->items.push_back(AsmItem{al});
+                            mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
                             ++stats.labels_emitted;
                         }
                     }
@@ -856,13 +884,67 @@ public:
                         intel_mode_ = false;
                     } else if (dir == ".text") {
                         in_text = true;
-                    } else if (dir == ".data" || dir == ".rodata" || dir == ".bss") {
+                        cur_data_idx = kNone;
+                    } else if (dir == ".data") {
                         in_text = false;
+                        cur_data_sec = ".data";
+                        cur_data_mut = true;
+                        cur_data_idx = kNone;
+                    } else if (dir == ".rodata" || dir == ".const" || dir == ".cstring") {
+                        if (dir == ".const" || dir == ".cstring") mod.detected_os = TargetOs::MacOS;
+                        in_text = false;
+                        cur_data_sec = ".rodata";
+                        cur_data_mut = false;
+                        cur_data_idx = kNone;
+                    } else if (dir == ".bss") {
+                        in_text = false;
+                        cur_data_sec = ".bss";
+                        cur_data_mut = true;
+                        cur_data_idx = kNone;
                     } else if (dir == ".section") {
                         std::string arg_lo = to_lower_ascii(arg);
-                        in_text = (arg_lo.find(".text") != std::string::npos ||
-                                   arg_lo.find("__text") != std::string::npos);
-                    } else if (dir == ".globl" || dir == ".global") {
+                        if (arg_lo.find("__text") != std::string::npos ||
+                            arg_lo.find("__data") != std::string::npos ||
+                            arg_lo.find("__const") != std::string::npos) {
+                            mod.detected_os = TargetOs::MacOS;
+                        }
+                        if (arg_lo.find(".text") != std::string::npos ||
+                            arg_lo.find("__text,__text") != std::string::npos) {
+                            in_text = true;
+                            cur_data_idx = kNone;
+                        } else {
+                            in_text = false;
+                            cur_data_idx = kNone;
+                            if (arg_lo.find(".bss") != std::string::npos ||
+                                arg_lo.find("__bss") != std::string::npos) {
+                                cur_data_sec = ".bss";
+                                cur_data_mut = true;
+                            } else if (arg_lo.find(".rodata") != std::string::npos ||
+                                       arg_lo.find(".rdata") != std::string::npos ||
+                                       arg_lo.find("__const") != std::string::npos ||
+                                       arg_lo.find("__cstring") != std::string::npos ||
+                                       arg_lo.find("__literal") != std::string::npos) {
+                                cur_data_sec = ".rodata";
+                                cur_data_mut = false;
+                            } else {
+                                cur_data_sec = ".data";
+                                cur_data_mut = true;
+                            }
+                        }
+                    } else if (dir == ".subsections_via_symbols" || dir == ".build_version" ||
+                               dir == ".alt_entry" || dir == ".no_dead_strip") {
+                        mod.detected_os = TargetOs::MacOS;
+                    } else if (dir == ".def" || dir == ".seh_proc" || dir == ".seh_endproc" ||
+                               dir == ".seh_pushreg" || dir == ".seh_stackalloc" ||
+                               dir == ".seh_endprologue") {
+                        mod.detected_os = TargetOs::Windows;
+                        if (dir == ".def" && !arg.empty()) {
+                            auto dsp = arg.find_first_of(" \t,;");
+                            std::string_view dsym = (dsp == std::string_view::npos) ? arg : arg.substr(0, dsp);
+                            if (is_valid_asm_symbol(dsym)) func_syms.insert(mod.intern(dsym));
+                        }
+                    } else if (dir == ".globl" || dir == ".global" || dir == ".private_extern") {
+                        if (dir == ".private_extern") mod.detected_os = TargetOs::MacOS;
                         split_operands(arg, raw_ops);
                         for (auto sym : raw_ops) {
                             sym = trim_ws(sym);
@@ -872,6 +954,9 @@ public:
                                 for (auto& f : mod.functions) {
                                     if (f.name == isym) f.is_global = true;
                                 }
+                                for (auto& d_item : mod.data_items) {
+                                    if (d_item.name == isym) d_item.is_global = true;
+                                }
                             }
                         }
                     } else if (dir == ".type") {
@@ -880,13 +965,18 @@ public:
                             to_lower_ascii(raw_ops[1]).find("function") != std::string::npos) {
                             func_syms.insert(mod.intern(raw_ops[0]));
                         }
+                    } else if (!in_text || dir == ".comm" || dir == ".lcomm" || dir == ".zerofill") {
+                        if (handle_gas_data_directive(dir, arg, cur_data_idx, mod, pp.consts)) {
+                            continue;
+                        }
                     }
                     ++stats.directives_skipped;
                     continue;
                 }
 
                 if (!in_text) continue;
-                if (!cur_fn) ensure_fn("_asm_entry", false);
+                if (cur_fn_idx == kNone) ensure_fn("_asm_entry", false);
+                auto& cur_fn = mod.functions[cur_fn_idx];
 
                 bool has_lock = pending_lock_;
                 pending_lock_ = false;
@@ -930,13 +1020,13 @@ public:
                 inst.normalized = norm.normalized;
 
                 if (norm.force_nop) {
-                    cur_fn->items.push_back(AsmItem{inst});
+                    cur_fn.items.push_back(AsmItem{inst});
                     continue;
                 }
 
                 if (inst.mnemonic == "nop" && !rest.empty()) {
                     inst.normalized = true;
-                    cur_fn->items.push_back(AsmItem{inst});
+                    cur_fn.items.push_back(AsmItem{inst});
                     continue;
                 }
 
@@ -959,8 +1049,8 @@ public:
                     for (std::string_view rop : raw_ops) {
                         AsmOperand op;
                         bool parsed = intel_mode_
-                                          ? parse_intel_operand(rop, branch, mod, op, err)
-                                          : parse_att_operand(rop, branch, mod, mem_parts, op, err);
+                                          ? parse_intel_operand(rop, branch, mod, pp.consts, op, err)
+                                          : parse_att_operand(rop, branch, mod, pp.consts, mem_parts, op, err);
                         if (!parsed) {
                             ok = false;
                             break;
@@ -1047,7 +1137,7 @@ public:
                     inst.skip_reason = err;
                 }
 
-                cur_fn->items.push_back(AsmItem{inst});
+                cur_fn.items.push_back(AsmItem{inst});
             }
         }
         (void)warnings;

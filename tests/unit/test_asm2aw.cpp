@@ -17,8 +17,9 @@ using namespace aw;
 namespace {
 
 template <typename Arch>
-bool assemble_aw_source(std::string_view src, gen::ArchKind arch_kind, gen::AbiKind abi,
-                        std::string& err_out) {
+bool assemble_aw_source_ex(std::string_view src, gen::ArchKind arch_kind, std::string_view os_name,
+                           gen::AbiKind abi, obj::ObjectFormat fmt, std::string& err_out,
+                           obj::ObjectFile* obj_out = nullptr) {
     SourceManager sm;
     DiagEngine diag;
     StringInterner interner;
@@ -31,7 +32,7 @@ bool assemble_aw_source(std::string_view src, gen::ArchKind arch_kind, gen::AbiK
         return false;
     }
 
-    sema::TargetEnv env{arch_kind, "linux", abi};
+    sema::TargetEnv env{arch_kind, std::string(os_name), abi};
     sema::Resolver resolver(ast, interner, diag, env);
     auto hir = resolver.resolve(loader, *root);
     if (diag.has_errors()) {
@@ -48,12 +49,21 @@ bool assemble_aw_source(std::string_view src, gen::ArchKind arch_kind, gen::AbiK
     mir::CfgBuildPass<Arch> cfg;
     cfg.run(*mir, diag);
 
-    auto obj = mir::layout_and_encode<Arch>(*mir, sm, obj::ObjectFormat::ELF64, false, diag);
+    auto obj = mir::layout_and_encode<Arch>(*mir, sm, fmt, false, diag);
     if (!obj.has_value() || diag.has_errors()) {
         err_out = diag.render_all(sm);
         return false;
     }
-    return !obj->text_bytes.empty();
+    bool ok = !obj->text_bytes.empty();
+    if (obj_out) *obj_out = std::move(*obj);
+    return ok;
+}
+
+template <typename Arch>
+bool assemble_aw_source(std::string_view src, gen::ArchKind arch_kind, gen::AbiKind abi,
+                        std::string& err_out) {
+    return assemble_aw_source_ex<Arch>(src, arch_kind, "linux", abi, obj::ObjectFormat::ELF64,
+                                       err_out);
 }
 
 }  // namespace
@@ -387,4 +397,148 @@ BOOM
 )";
     auto pp_rec = asm2aw::preprocess_source(rec, asm2aw::Dialect::GasAttX86_64, no_def);
     AW_CHECK(pp_rec.macros_expanded <= 64u);
+}
+
+AW_TEST(asm2aw, gas_data_macros_darwin_and_windows) {
+    // 1. GAS .rodata/.data/.bss real byte emission + GAS .macro/.equ/#ifdef end-to-end
+    const char* gas_data = R"(
+#ifdef ADD_BIAS
+.equ BIAS, 7
+#else
+.equ BIAS, 0
+#endif
+.macro ADD_CONST reg, imm
+    addq $\imm, \reg
+.endm
+    .section .rodata
+msg:
+    .asciz "Hi!"
+    .byte 0x2A
+    .data
+tbl:
+    .quad 0x1122334455667788
+    .bss
+scratch:
+    .zero 32
+    .comm shared_buf, 16, 8
+    .text
+    .globl use_data
+use_data:
+    leaq msg(%rip), %rax
+    movq tbl(%rip), %rcx
+    leaq scratch(%rip), %rdx
+    ADD_CONST %rcx, BIAS
+    addq %rcx, %rax
+    retq
+)";
+    asm2aw::TranslateOptions opts;
+    opts.defines = {{"ADD_BIAS", "1"}};
+    auto tr = asm2aw::translate(gas_data, opts);
+    AW_REQUIRE(tr.ok);
+    AW_CHECK_EQ(tr.stats.insts_skipped, 0u);
+    AW_CHECK(tr.aw_source.find("section(\".rodata\")") != std::string::npos);
+    AW_CHECK(tr.aw_source.find("section(\".data\")") != std::string::npos);
+    AW_CHECK(tr.aw_source.find("section(\".bss\") = { ..zero }") != std::string::npos);
+    AW_CHECK(tr.aw_source.find("add rcx, 7") != std::string::npos);
+
+    std::string err;
+    obj::ObjectFile obj;
+    bool ok = assemble_aw_source_ex<arch::X86_64>(tr.aw_source, gen::ArchKind::X86_64, "linux",
+                                                  gen::AbiKind::sysv64, obj::ObjectFormat::ELF64,
+                                                  err, &obj);
+    if (!ok) std::fprintf(stderr, "GAS data asm error:\n%s\n%s\n", err.c_str(), tr.aw_source.c_str());
+    AW_REQUIRE(ok);
+    // Verify msg in .rodata actually contains "Hi!\0*" (5 bytes) and tbl in .data has 8 bytes
+    bool found_msg = false;
+    bool found_tbl = false;
+    for (const auto& ds : obj.data_symbols) {
+        if (ds.name == "msg" && ds.section == ".rodata") {
+            found_msg = true;
+            AW_REQUIRE(ds.bytes.size() == 5u);
+            AW_CHECK_EQ(ds.bytes[0], static_cast<uint8_t>('H'));
+            AW_CHECK_EQ(ds.bytes[1], static_cast<uint8_t>('i'));
+            AW_CHECK_EQ(ds.bytes[2], static_cast<uint8_t>('!'));
+            AW_CHECK_EQ(ds.bytes[3], 0u);
+            AW_CHECK_EQ(ds.bytes[4], 0x2Au);
+        } else if (ds.name == "tbl" && ds.section == ".data") {
+            found_tbl = true;
+            AW_REQUIRE(ds.bytes.size() == 8u);
+            AW_CHECK_EQ(ds.bytes[0], 0x88u);
+            AW_CHECK_EQ(ds.bytes[7], 0x11u);
+        }
+    }
+    AW_CHECK(found_msg);
+    AW_CHECK(found_tbl);
+
+    // 2. Apple Darwin Mach-O x86-64
+    const char* darwin_x64 = R"(
+    .section __TEXT,__text,regular,pure_instructions
+    .build_version macos, 14, 0
+    .globl _darwin_fn
+    .private_extern _helper
+_darwin_fn:
+    cmpq $0, %rdi
+    je LBB0_1
+    leaq l_str(%rip), %rax
+    retq
+LBB0_1:
+    xorl %eax, %eax
+    retq
+    .section __TEXT,__cstring,cstring_literals
+l_str:
+    .asciz "mac"
+    .subsections_via_symbols
+)";
+    auto tr_mac64 = asm2aw::translate(darwin_x64);
+    AW_REQUIRE(tr_mac64.ok);
+    AW_CHECK_EQ(tr_mac64.stats.insts_skipped, 0u);
+    ok = assemble_aw_source_ex<arch::X86_64>(tr_mac64.aw_source, gen::ArchKind::X86_64, "macos",
+                                             gen::AbiKind::sysv64, obj::ObjectFormat::MachO64, err);
+    if (!ok) std::fprintf(stderr, "Darwin x64 error:\n%s\n%s\n", err.c_str(), tr_mac64.aw_source.c_str());
+    AW_REQUIRE(ok);
+
+    // 3. Apple Darwin Mach-O AArch64 (@PAGE / @PAGEOFF + auto apple_arm64 ABI)
+    const char* darwin_arm64 = R"(
+    .section __TEXT,__text,regular,pure_instructions
+    .globl _mac_arm
+_mac_arm:
+    adrp x0, _mac_tbl@PAGE
+    add x0, x0, _mac_tbl@PAGEOFF
+    ldr x0, [x0]
+    ret
+    .section __DATA,__data
+_mac_tbl:
+    .quad 99
+    .subsections_via_symbols
+)";
+    auto tr_mac_arm = asm2aw::translate(darwin_arm64);
+    AW_REQUIRE(tr_mac_arm.ok);
+    AW_CHECK_EQ(tr_mac_arm.stats.insts_skipped, 0u);
+    AW_CHECK(tr_mac_arm.aw_source.find("abi(apple_arm64)") != std::string::npos);
+    ok = assemble_aw_source_ex<arch::AArch64>(tr_mac_arm.aw_source, gen::ArchKind::AArch64, "macos",
+                                              gen::AbiKind::apple_arm64, obj::ObjectFormat::MachO64,
+                                              err);
+    if (!ok) std::fprintf(stderr, "Darwin arm64 error:\n%s\n%s\n", err.c_str(), tr_mac_arm.aw_source.c_str());
+    AW_REQUIRE(ok);
+
+    // 4. Windows COFF GAS x86-64 (.def / .seh_proc -> auto win64 ABI)
+    const char* win_gas = R"(
+    .text
+    .def win_add; .scl 2; .type 32; .endef
+    .globl win_add
+    .seh_proc win_add
+win_add:
+    .seh_endprologue
+    leaq (%rcx,%rdx), %rax
+    retq
+    .seh_endproc
+)";
+    auto tr_win = asm2aw::translate(win_gas);
+    AW_REQUIRE(tr_win.ok);
+    AW_CHECK_EQ(tr_win.stats.insts_skipped, 0u);
+    AW_CHECK(tr_win.aw_source.find("abi(win64)") != std::string::npos);
+    ok = assemble_aw_source_ex<arch::X86_64>(tr_win.aw_source, gen::ArchKind::X86_64, "windows",
+                                             gen::AbiKind::win64, obj::ObjectFormat::COFF64, err);
+    if (!ok) std::fprintf(stderr, "Win GAS error:\n%s\n%s\n", err.c_str(), tr_win.aw_source.c_str());
+    AW_REQUIRE(ok);
 }
