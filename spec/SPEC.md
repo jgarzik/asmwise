@@ -255,8 +255,23 @@ Diagnostics are emitted only for reachable blocks $b \in \text{Reach}(G, b_{\tex
 
 ### 9.1 Stack Discipline & ABI Preservation (`StackVerifyPass`)
 
-State domain: $S = (\text{depth} \in \mathbb{Z},\ \text{conflict} \in \mathbb{B},\ \text{dynamic} \in \mathbb{B},\ \text{saved} \subseteq \mathcal{U},\ \text{mod\_saved} \subseteq \mathcal{U},\ \text{clob\_cs} \subseteq \mathcal{U})$.  
-Join: $\text{conflict}' = \text{conflict}_1 \lor \text{conflict}_2 \lor (\neg \text{dyn} \land d_1 \neq d_2)$, $\text{saved}' = \text{saved}_1 \cap \text{saved}_2$, $\text{mod\_saved}' = \text{mod\_saved}_1 \cup \text{mod\_saved}_2$, $\text{clob\_cs}' = \text{clob\_cs}_1 \cup \text{clob\_cs}_2$.
+The stack verifier tracks *values*, not register names. Let $\text{CS}(\text{abi}) = \langle c_1, \dots, c_n \rangle$ be the ABI's callee-saved registers (excluding SP) and let the abstract value domain be $V = \{\top\} \cup \{\text{entry}(c_k)\}$, where $\text{entry}(c_k)$ is "the value $c_k$ held on function entry" and $\top$ is unknown.
+
+State domain: $S = (\text{depth} \in \mathbb{Z},\ \text{conflict} \in \mathbb{B},\ \text{dynamic} \in \mathbb{B},\ \text{fp} \in \mathbb{Z} \cup \{\top\},\ \text{reg}: \text{Reg} \to V,\ \text{slot}: \mathbb{Z} \rightharpoonup V)$.
+
+- $\text{depth}$ is the net SP delta from entry; $\text{fp}$ is the frame pointer's offset from entry SP when it was set from SP (`mov rbp, rsp`, `mov x29, sp`, `lea rbp, [rsp + k]`, `add x29, sp, #k`).
+- $\text{reg}$ covers every GPR and vector register; $\text{slot}$ maps 8-byte stack slots at known offsets from entry SP to the value stored there.
+- Entry: $\text{depth} = 0$, $\text{fp} = \top$, $\text{reg}(c_k) = \text{entry}(c_k)$, all other registers $\top$, no slots.
+- Join: $\text{conflict}' = \text{conflict}_1 \lor \text{conflict}_2 \lor (\neg \text{dyn} \land d_1 \neq d_2)$, $\text{dynamic}' = \text{dyn}_1 \lor \text{dyn}_2$; $\text{fp}$, $\text{reg}$ and $\text{slot}$ keep a value only where both paths agree (otherwise $\top$ / dropped).
+
+Transfer (value-carrying registers are 64-bit GPRs and, on AArch64, the 64-bit `dN` views, since AAPCS64 only preserves the low 64 bits of v8–v15):
+- `push r` stores $\text{reg}(r)$ to $\text{slot}(\text{depth} - 8)$; `pop r` loads $\text{reg}(r) \leftarrow \text{slot}(\text{depth})$. `stp`/`str`/`stur` and `ldp`/`ldr`/`ldur` with SP- or FP-relative addresses (including pre/post-index writeback) store and load the corresponding slots; `mov r64, [m]` / `mov [m], r64` do the same on x86-64.
+- `mov`/`fmov` between value-carrying registers copies the value; `xchg` swaps.
+- Any other write or clobber of a register (including the caller-saved set at a `call`) sets it to $\top$. Any other write to stack memory at a known address drops the overlapping slots.
+- Slots below $\text{depth} - \text{abi.red\_zone}$ are dropped (released stack is not preserved); at a `call`, slots below SP and the callee's shadow space are dropped.
+- `mov rsp, rbp`, `lea rsp, [rbp + k]`, `leave`, `mov sp, x29` and `add|sub sp, x29, #k` recover a known $\text{depth}$ from $\text{fp}$. `sub`/`and` of SP by an amount unknown statically sets $\text{dynamic}$; any other unrecognized SP write also discards all slots.
+
+A function **exit** is a `FlowKind::Ret` instruction or a direct jump (conditional or not) to a label that is not a block of the current function (a tail call).
 
 r[aw.stack.merge_depth]
 At every reachable CFG merge block where $\text{dynamic} = \text{false}$, all incoming paths MUST agree on net stack pointer delta (`E0401` if $\text{conflict} = \text{true}$).
@@ -265,10 +280,17 @@ r[aw.stack.call_align]
 Immediately before any `FlowKind::Call` instruction (when $\neg\text{dynamic} \land \neg\text{conflict}$), $(\text{entry\_misalign} - \text{depth}) \bmod \text{abi.stack\_align} = 0$ MUST hold (`E0402` otherwise).
 
 r[aw.stack.callee_saved]
-Modifying any ABI callee-saved register $r \in \text{CS}(\text{abi})$ without first saving it (`push r` on x86-64; `stp ..., [sp|x29, ...]` on AArch64) adds $r$ to $\text{clob\_cs}$; modifying $r$ while saved adds $r$ to $\text{mod\_saved}$. Restoring via `pop`/`ldp [sp|x29, ...]`/`leave` clears both sets. At any `FlowKind::Ret` inside a non-handler function, $\text{clob\_cs} \cup \text{mod\_saved} = \emptyset$ MUST hold (`E0403` otherwise).
+At every exit of a non-handler function, $\text{reg}(c_k) = \text{entry}(c_k)$ MUST hold for every $c_k \in \text{CS}(\text{abi})$ (`E0403` otherwise). The diagnostic names each offending register and, when known, whose entry value it holds instead (e.g. restoring `push rbx; push r12` with `pop rbx; pop r12` reports that `rbx` holds the entry value of `r12`). Saving a register somewhere the verifier cannot track (see *Limits* below) is conservatively rejected.
 
 r[aw.stack.exit_depth]
-At any `FlowKind::Ret` instruction (when $\neg\text{dynamic} \land \neg\text{conflict}$), $\text{depth} = 0$ MUST hold (`E0404` otherwise).
+At every exit (when $\neg\text{dynamic} \land \neg\text{conflict}$), $\text{depth} = 0$ MUST hold (`E0404` otherwise).
+
+**Limits of the stack verifier.** These are deliberate trade-offs, not guarantees:
+- Stores through registers other than SP or a tracked frame pointer are assumed not to overwrite save slots (there is no pointer/alias analysis).
+- While $\text{dynamic}$ holds, SP-relative accesses are assumed to target the dynamically allocated area, and `sub`/`and` of SP are assumed to allocate rather than release.
+- Indirect jumps (`jmp rax`, `br x16`) are not treated as exits, so an indirect tail call is not checked.
+- Win64 `xmm6`–`xmm15` are callee-saved, but no 128-bit vector store/load is in the ISA tables yet, so a function that writes them cannot currently be verified.
+- `unchecked(stack)` and `raw_asm` instructions are skipped entirely.
 
 r[aw.stack.frame_locals]
 `local name: Type [align(N)]` declarations are permitted only in functions annotated with `frame(auto)` (`E0406` otherwise). `frame(auto)` emits exact aligned prologue/epilogue and CFI/SEH unwind metadata automatically.
