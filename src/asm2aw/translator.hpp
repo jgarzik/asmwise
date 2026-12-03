@@ -25,6 +25,8 @@ namespace aw::asm2aw {
 [[nodiscard]] bool is_valid_asm_symbol(std::string_view s) noexcept;
 [[nodiscard]] std::string to_lower_ascii(std::string_view s);
 [[nodiscard]] std::string_view trim_ws(std::string_view s) noexcept;
+void append_i64(std::string& dst, int64_t v);
+void append_u64(std::string& dst, uint64_t v);
 
 // Translate one or more assembly source buffers into valid asmwise (.aw) source text.
 [[nodiscard]] TranslateResult translate(std::string_view src, const TranslateOptions& opts = {});
