@@ -22,6 +22,11 @@ import sys
 import tempfile
 import tomllib
 
+# Per-invocation limit for asmwise subprocesses; it only guards against hangs. Each call takes
+# milliseconds normally, but debug g++ ASan/UBSan builds on arm64 CI runners are about 100x slower
+# and run beside the other test suites under `make -j`, which pushed a 5 s limit over the edge.
+CLI_TIMEOUT = 60
+
 
 # ---- PEG AST ----
 
@@ -536,7 +541,7 @@ def main() -> int:
             bad_path = tmp / f"{name}.aw"
             bad_path.write_text(bad_src, encoding="utf-8")
             rc = subprocess.run([str(args.bin), "--check-syntax", str(bad_path)],
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=CLI_TIMEOUT)
             if rc.returncode == 0:
                 print(f"[GRAMMAR FAIL] Negative case '{name}' unexpectedly accepted by asmwise --check-syntax",
                       file=sys.stderr)
@@ -555,7 +560,7 @@ def main() -> int:
             fpath = tmp / f"fuzz_{i}.aw"
             fpath.write_text(src, encoding="utf-8")
             rc = subprocess.run([str(args.bin), "--check-syntax", str(fpath)],
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=CLI_TIMEOUT)
             if rc.returncode != 0:
                 print(f"[GRAMMAR FAIL] Fuzz module #{i} rejected by asmwise --check-syntax:\n{rc.stderr}",
                       file=sys.stderr)
