@@ -331,21 +331,13 @@ std::size_t armasm_data_elem_size(std::string_view lo) noexcept {
 
 bool handle_armasm_data(std::string_view kw_lo, std::string_view arg, std::size_t cur_data_idx,
                         AsmModule& mod, const StringMap<int64_t>& consts) {
-    constexpr std::size_t kMaxDataBuf = 4u * 1024u * 1024u;
     if (cur_data_idx >= mod.data_items.size()) return false;
     auto& di = mod.data_items[cur_data_idx];
-
-    auto flush_zeros = [&]() {
-        if (di.zero_bytes > 0 && di.bytes.size() + di.zero_bytes <= kMaxDataBuf) {
-            di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(di.zero_bytes), 0);
-            di.zero_bytes = 0;
-        }
-    };
 
     if (kw_lo == "space" || kw_lo == "%") {
         int64_t cnt = 0;
         if (eval_const_expr(arg, consts, ExprSyntax::ArmAsm, cnt) && cnt > 0) {
-            di.zero_bytes += static_cast<uint64_t>(cnt);
+            append_data_zeros(di, static_cast<uint64_t>(cnt));
         }
         return true;
     }
@@ -359,14 +351,19 @@ bool handle_armasm_data(std::string_view kw_lo, std::string_view arg, std::size_
                 if (parts.size() >= 2) (void)eval_const_expr(parts[1], consts, ExprSyntax::ArmAsm, val);
                 if (parts.size() >= 3) (void)eval_const_expr(parts[2], consts, ExprSyntax::ArmAsm, sz);
                 if (sz > 0 && sz <= 8) {
+                    uint64_t ucnt = static_cast<uint64_t>(cnt);
+                    uint64_t usz = static_cast<uint64_t>(sz);
+                    uint64_t total = (ucnt > kMaxDataTotalBytes / usz) ? kMaxDataTotalBytes : (ucnt * usz);
                     if (val == 0) {
-                        di.zero_bytes += static_cast<uint64_t>(cnt) * static_cast<uint64_t>(sz);
-                    } else {
-                        flush_zeros();
-                        int64_t capped = std::min<int64_t>(cnt, 16384);
-                        for (int64_t k = 0; k < capped && di.bytes.size() + static_cast<std::size_t>(sz) <= kMaxDataBuf; ++k) {
-                            append_le_uint(di.bytes, static_cast<uint64_t>(val), static_cast<std::size_t>(sz));
+                        append_data_zeros(di, total);
+                    } else if (flush_data_zeros(di) &&
+                               ucnt <= (kMaxDataLiteralBytes - di.bytes.size()) / usz) {
+                        for (uint64_t k = 0; k < ucnt; ++k) {
+                            append_le_uint(di.bytes, static_cast<uint64_t>(val), static_cast<std::size_t>(usz));
                         }
+                    } else {
+                        di.truncated = true;
+                        append_data_zeros(di, total);
                     }
                 }
             }
@@ -379,29 +376,25 @@ bool handle_armasm_data(std::string_view kw_lo, std::string_view arg, std::size_
 
     std::vector<std::string_view> items;
     split_armasm_csv(arg, items);
+    std::vector<uint8_t> tmp;
     for (std::string_view tok : items) {
         if (tok.empty()) continue;
         if (tok.size() >= 2 &&
             ((tok.front() == '"' && tok.back() == '"') ||
              (tok.front() == '\'' && tok.back() == '\''))) {
-            flush_zeros();
+            tmp.clear();
             for (std::size_t i = 1; i + 1 < tok.size(); ++i) {
-                if (di.bytes.size() < kMaxDataBuf) di.bytes.push_back(static_cast<uint8_t>(tok[i]));
+                tmp.push_back(static_cast<uint8_t>(tok[i]));
             }
+            if (elem_sz > 1 && (tmp.size() % elem_sz) != 0) {
+                tmp.resize(tmp.size() + (elem_sz - (tmp.size() % elem_sz)), 0u);
+            }
+            append_data_bytes(di, tmp);
             continue;
         }
         int64_t v = 0;
         (void)eval_const_expr(tok, consts, ExprSyntax::ArmAsm, v);
-        if (v == 0 && di.bytes.empty()) {
-            di.zero_bytes += elem_sz;
-        } else {
-            flush_zeros();
-            if (di.bytes.size() + elem_sz <= kMaxDataBuf) {
-                append_le_uint(di.bytes, static_cast<uint64_t>(v), elem_sz);
-            } else {
-                di.zero_bytes += elem_sz;
-            }
-        }
+        append_data_le_uint(di, static_cast<uint64_t>(v), elem_sz);
     }
     return true;
 }
@@ -497,37 +490,49 @@ public:
             char b1[64];
             std::string_view lo1 = lower_short(tok1, b1);
 
-            // Handle column-0 label (or colon-terminated label) unless tok1 is a known standalone directive
-            if ((col0 || had_colon) && !is_directive_kw(lo1) && !is_armasm_data_kw(lo1)) {
-                // Peek second token to see if this is `name PROC` / `name DATA_DIR` / bare label
-                std::size_t sp2 = rest1.find_first_of(" \t");
-                std::string_view tok2 = (sp2 == std::string_view::npos) ? rest1 : rest1.substr(0, sp2);
-                std::string_view rest2 = (sp2 == std::string_view::npos) ? std::string_view{} : trim_ws(rest1.substr(sp2 + 1));
-                char b2[64];
-                std::string_view lo2 = lower_short(tok2, b2);
+            // Peek second token for `name PROC` / `name ENDP` / `name DATA_DIR` (even when indented)
+            std::size_t sp2_peek = rest1.find_first_of(" \t");
+            std::string_view tok2_peek = (sp2_peek == std::string_view::npos) ? rest1 : rest1.substr(0, sp2_peek);
+            std::string_view rest2_peek = (sp2_peek == std::string_view::npos) ? std::string_view{} : trim_ws(rest1.substr(sp2_peek + 1));
+            char b2_peek[64];
+            std::string_view lo2_peek = lower_short(tok2_peek, b2_peek);
 
-                if (lo2 == "proc" || lo2 == "function") {
+            if (!is_directive_kw(lo1) && !is_armasm_data_kw(lo1)) {
+                if (lo2_peek == "proc" || lo2_peek == "function") {
                     ++stats.directives_skipped;
-                    in_text = true;
-                    in_proc = true;
-                    start_fn(tok1);
+                    std::string_view clean = strip_bars(tok1);
+                    if (!clean.empty()) {
+                        in_text = true;
+                        in_proc = true;
+                        start_fn(clean);
+                    }
                     continue;
                 }
-                if (lo2 == "endp" || lo2 == "endfunc") {
+                if (lo2_peek == "endp" || lo2_peek == "endfunc") {
                     ++stats.directives_skipped;
                     in_proc = false;
                     cur_fn_idx = kNone;
                     continue;
                 }
-                if (!in_text && is_armasm_data_kw(lo2)) {
-                    start_data(tok1);
-                    (void)handle_armasm_data(lo2, rest2, cur_data_idx, mod, pp.consts);
+                if (!in_text && is_armasm_data_kw(lo2_peek)) {
+                    std::string_view clean = strip_bars(tok1);
+                    if (!clean.empty()) {
+                        start_data(clean);
+                        (void)handle_armasm_data(lo2_peek, rest2_peek, cur_data_idx, mod, pp.consts);
+                    }
                     continue;
                 }
+            }
 
+            // Handle column-0 label (or colon-terminated label) unless tok1 is a known standalone directive
+            // or a known column-0 AArch64 instruction (e.g. `ret` without indentation)
+            bool is_known_mn = !had_colon && !lo1.empty() && !gen::aarch64::lookup_mnemonic(lo1).empty();
+            if ((col0 || had_colon) && !is_directive_kw(lo1) && !is_armasm_data_kw(lo1) && !is_known_mn) {
                 // Standalone label (possibly followed on the same line by an instruction)
                 std::string_view clean_lbl = strip_bars(tok1);
-                if (!in_text) {
+                if (clean_lbl.empty()) {
+                    if (rest1.empty()) continue;
+                } else if (!in_text) {
                     if (is_valid_asm_symbol(clean_lbl)) start_data(clean_lbl);
                 } else if (is_all_digits(clean_lbl)) {
                     uint32_t nid = 0;
@@ -564,8 +569,19 @@ public:
 
             if (lo1 == "area") {
                 ++stats.directives_skipped;
-                std::string full_lo = to_lower_ascii(rest1);
-                if (full_lo.find("code") != std::string::npos) {
+                std::vector<std::string_view> ap;
+                split_armasm_csv(rest1, ap);
+                bool has_code_attr = false;
+                bool has_noinit = false;
+                bool has_readonly = false;
+                std::string sec_name_lo = ap.empty() ? std::string{} : to_lower_ascii(strip_bars(ap[0]));
+                for (std::size_t ai = 1; ai < ap.size(); ++ai) {
+                    std::string alo = to_lower_ascii(trim_ws(ap[ai]));
+                    if (alo == "code") has_code_attr = true;
+                    else if (alo == "noinit") has_noinit = true;
+                    else if (alo == "readonly") has_readonly = true;
+                }
+                if (has_code_attr || sec_name_lo == ".text") {
                     in_text = true;
                     cur_data_idx = kNone;
                 } else {
@@ -573,12 +589,12 @@ public:
                     in_proc = false;
                     cur_fn_idx = kNone;
                     cur_data_idx = kNone;
-                    if (full_lo.find("noinit") != std::string::npos || full_lo.find(".bss") != std::string::npos) {
+                    if (has_noinit || sec_name_lo.find(".bss") != std::string::npos) {
                         cur_data_sec = ".bss";
                         cur_data_mut = true;
-                    } else if (full_lo.find("readonly") != std::string::npos ||
-                               full_lo.find(".rdata") != std::string::npos ||
-                               full_lo.find(".rodata") != std::string::npos) {
+                    } else if (has_readonly ||
+                               sec_name_lo.find(".rdata") != std::string::npos ||
+                               sec_name_lo.find(".rodata") != std::string::npos) {
                         cur_data_sec = ".rodata";
                         cur_data_mut = false;
                     } else {
@@ -616,12 +632,14 @@ public:
                 std::vector<std::string_view> parts;
                 split_armasm_csv(rest1, parts);
                 if (!parts.empty()) {
-                    in_text = true;
-                    in_proc = true;
                     std::string_view fname = strip_bars(parts[0]);
-                    std::string_view is = mod.intern(fname);
-                    globals.insert(is);
-                    start_fn(fname);
+                    if (!fname.empty()) {
+                        in_text = true;
+                        in_proc = true;
+                        std::string_view is = mod.intern(fname);
+                        globals.insert(is);
+                        start_fn(fname);
+                    }
                 }
                 continue;
             }
@@ -662,6 +680,24 @@ public:
             inst.mnemonic = normalize_arm_mnemonic(tok1, norm, mod);
             inst.normalized = norm;
 
+            // Normalize AArch64 barriers (`dmb ish` -> `dmb_ish`, `dsb sy` -> `dsb_sy`)
+            if ((inst.mnemonic == "dmb" || inst.mnemonic == "dsb") && !rest1.empty()) {
+                char bbuf[64];
+                std::string_view bar = lower_short(rest1, bbuf);
+                if (inst.mnemonic == "dmb" && bar == "ish") {
+                    inst.mnemonic = "dmb_ish";
+                    inst.normalized = true;
+                    mod.functions[cur_fn_idx].items.push_back(AsmItem{inst});
+                    continue;
+                }
+                if (inst.mnemonic == "dsb" && bar == "sy") {
+                    inst.mnemonic = "dsb_sy";
+                    inst.normalized = true;
+                    mod.functions[cur_fn_idx].items.push_back(AsmItem{inst});
+                    continue;
+                }
+            }
+
             bool is_br = is_arm_branch(inst.mnemonic);
             bool is_adrp = (inst.mnemonic == "adrp" || inst.mnemonic == "adr");
 
@@ -679,6 +715,7 @@ public:
                                     eval_const_expr(off, pp.consts, ExprSyntax::ArmAsm, post_val)) {
                                     prev_mem->post_index = true;
                                     prev_mem->post_imm = post_val;
+                                    prev_mem->disp = post_val;
                                     continue;
                                 }
                             }

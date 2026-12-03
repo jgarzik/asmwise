@@ -226,6 +226,17 @@ public:
         auto pp = preprocess_source(raw_src, Dialect::GasAArch64, opts);
         std::string_view src = pp.text;
 
+        // Pre-detect Apple Darwin Mach-O files so early trailing `;` comments are stripped cleanly
+        {
+            std::string_view head = src.substr(0, std::min<std::size_t>(src.size(), 4096));
+            if (head.find("__TEXT,") != std::string_view::npos ||
+                head.find(".subsections_via_symbols") != std::string_view::npos ||
+                head.find(".private_extern") != std::string_view::npos ||
+                head.find(".build_version") != std::string_view::npos) {
+                mod.detected_os = TargetOs::MacOS;
+            }
+        }
+
         constexpr std::size_t kNone = ~std::size_t{0};
         std::unordered_set<std::string_view> globals;
         std::unordered_set<std::string_view> func_syms;
@@ -513,9 +524,9 @@ public:
                         }
                         if (!mem.pre_index && mem_parts.size() == 1 && oi + 1 < raw_ops.size()) {
                             auto next_op = trim_ws(raw_ops[oi + 1]);
-                            if (!next_op.empty() && next_op.front() == '#') {
+                            if (!next_op.empty()) {
                                 int64_t pd = 0;
-                                auto ps = trim_ws(next_op.substr(1));
+                                auto ps = (next_op.front() == '#') ? trim_ws(next_op.substr(1)) : next_op;
                                 if (parse_int_literal(ps, pd) ||
                                     eval_const_expr(ps, pp.consts, ExprSyntax::Gas, pd)) {
                                     mem.post_index = true;
@@ -538,7 +549,8 @@ public:
                                 auto amt_s = trim_ws(rop.substr(ssp));
                                 if (!amt_s.empty() && amt_s.front() == '#') amt_s = trim_ws(amt_s.substr(1));
                                 int64_t amt = 0;
-                                if (!parse_int_literal(amt_s, amt)) {
+                                if (!parse_int_literal(amt_s, amt) &&
+                                    !eval_const_expr(amt_s, pp.consts, ExprSyntax::Gas, amt)) {
                                     ok = false; err = "invalid shift amount"; break;
                                 }
                                 std::string_view sk_lit = (sk == "lsl") ? "lsl" : (sk == "lsr" ? "lsr" : "asr");
@@ -548,8 +560,27 @@ public:
                         }
                     }
 
+                    // Handle `#` immediates, including `#:lo12:sym` and `#sym@PAGEOFF`
                     if (rop.front() == '#') {
                         auto im_s = trim_ws(rop.substr(1));
+                        if (im_s.starts_with(":lo12:")) {
+                            auto sym = trim_ws(im_s.substr(6));
+                            if (!is_valid_asm_symbol(sym)) {
+                                ok = false; err = "invalid :lo12: symbol"; break;
+                            }
+                            inst.ops.push_back(ImmOp{0, mod.intern(sym), false});
+                            continue;
+                        }
+                        if (auto at = im_s.find('@'); at != std::string_view::npos) {
+                            std::string_view sym = trim_ws(im_s.substr(0, at));
+                            std::string_view mod_s = trim_ws(im_s.substr(at + 1));
+                            char mbuf[64];
+                            if (lower_short(mod_s, mbuf) == "pageoff" && is_valid_asm_symbol(sym)) {
+                                mod.detected_os = TargetOs::MacOS;
+                                inst.ops.push_back(ImmOp{0, mod.intern(sym), false});
+                                continue;
+                            }
+                        }
                         int64_t iv = 0;
                         if (parse_int_literal(im_s, iv) ||
                             eval_const_expr(im_s, pp.consts, ExprSyntax::Gas, iv)) {

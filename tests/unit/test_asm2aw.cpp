@@ -779,3 +779,209 @@ bump_here BUMP x1
     }
     AW_CHECK(found_tbl);
 }
+
+AW_TEST(asm2aw, review_hardening_and_adversarial) {
+    // 1. ConstExprParser edge cases: 0Bh hex, GAS 1b rejection, short-circuit &&/||, bitwise NOT, :def:, >>
+    StringMap<int64_t> consts;
+    consts["defined_one"] = 1;
+    int64_t val = 0;
+    AW_REQUIRE(asm2aw::eval_const_expr("0Bh + 0B8h", consts, asm2aw::ExprSyntax::Masm, val));
+    AW_CHECK_EQ(val, 0x0B + 0xB8);
+    AW_CHECK(!asm2aw::eval_const_expr("1b", consts, asm2aw::ExprSyntax::Gas, val));
+    AW_REQUIRE(asm2aw::eval_const_expr("!defined(UNDEF_SYM) || UNDEF_SYM == 0", consts, asm2aw::ExprSyntax::Gas, val));
+    AW_CHECK_EQ(val, 1);
+    AW_REQUIRE(asm2aw::eval_const_expr("0 && (1 / 0)", consts, asm2aw::ExprSyntax::Gas, val));
+    AW_CHECK_EQ(val, 0);
+    AW_REQUIRE(asm2aw::eval_const_expr("NOT 15", consts, asm2aw::ExprSyntax::Masm, val));
+    AW_CHECK_EQ(val, -16);
+    AW_REQUIRE(asm2aw::eval_const_expr(":def:DEFINED_ONE", consts, asm2aw::ExprSyntax::ArmAsm, val));
+    AW_CHECK_EQ(val, 1);
+    AW_REQUIRE(asm2aw::eval_const_expr("(-4) >> 1", consts, asm2aw::ExprSyntax::Gas, val));
+    AW_CHECK_EQ(val, -2);
+
+    // 2. PreprocessResult SSO move/copy safety
+    asm2aw::TranslateOptions no_def;
+    auto pp_sso = asm2aw::preprocess_source("#define X 1\nnop\n", asm2aw::Dialect::GasAttX86_64, no_def);
+    asm2aw::PreprocessResult pp_moved(std::move(pp_sso));
+    asm2aw::PreprocessResult pp_copied(pp_moved);
+    AW_CHECK(pp_moved.text.find("nop") != std::string_view::npos);
+    AW_CHECK(pp_copied.text.find("nop") != std::string_view::npos);
+
+    // 3. NASM %imacro uppercase + %idefine + %10 + ARM $param. concat + #undef _WIN64
+    const char* nasm_icase = R"(
+%idefine MYREG rax
+%imacro DO_TEN 10
+    add myreg, %10
+%endmacro
+DO_TEN 1, 2, 3, 4, 5, 6, 7, 8, 9, 42
+)";
+    auto pp_ni = asm2aw::preprocess_source(nasm_icase, asm2aw::Dialect::NasmX86_64, no_def);
+    AW_CHECK(pp_ni.text.find("add rax, 42") != std::string_view::npos);
+
+    const char* arm_concat = R"(
+    MACRO
+    MK $p
+$p.end
+    nop
+    MEND
+    MK loop_
+)";
+    auto pp_ac = asm2aw::preprocess_source(arm_concat, asm2aw::Dialect::ArmAsm64, no_def);
+    AW_CHECK(pp_ac.text.find("loop_end") != std::string_view::npos);
+
+    const char* masm_undef = "#undef _WIN64\nIFDEF _WIN64\n  nop\nENDIF\n";
+    auto pp_mu = asm2aw::preprocess_source(masm_undef, asm2aw::Dialect::MasmX86_64, no_def);
+    AW_CHECK(pp_mu.text.find("nop") == std::string_view::npos);
+
+    // 4. Preprocessor DoS resistance (macro bomb + nested empty .rept)
+    const char* bomb = R"(
+#define A 12345678901234567890123456789012345678901234567890
+#define B A A A A A A A A A A A A A A A A A A A A
+#define C B B B B B B B B B B B B B B B B B B B B
+#define D C C C C C C C C C C C C C C C C C C C C
+D D D D D D D D D D
+)";
+    auto pp_bomb = asm2aw::preprocess_source(bomb, asm2aw::Dialect::GasAttX86_64, no_def);
+    AW_CHECK(pp_bomb.truncated);
+
+    const char* empty_rept = ".rept 16384\n.rept 16384\n.equ x, 1\n.endr\n.endr\n";
+    auto pp_rept = asm2aw::preprocess_source(empty_rept, asm2aw::Dialect::GasAttX86_64, no_def);
+    AW_CHECK(pp_rept.truncated);
+
+    // 5. Data section overflow/relocation/DoS safety
+    const char* gas_big_data = R"(
+    .data
+big_gap:
+    .zero 70000
+    .byte 0x42
+huge_fill:
+    .fill 0x2000000000000001, 8, 1
+comma_chr:
+    .byte ',', 0
+    .text
+    .globl f_dat
+f_dat:
+    leaq f_dat(%rip), %rax
+    movq (4+8)(%rbp), %rcx
+    movq big_gap - 8(%rip), %rdx
+    retq
+)";
+    AW_CHECK_EQ(asm2aw::detect_dialect(gas_big_data), asm2aw::Dialect::GasAttX86_64);
+    auto tr_gd = asm2aw::translate(gas_big_data);
+    AW_REQUIRE(tr_gd.ok);
+    AW_CHECK_EQ(tr_gd.stats.insts_skipped, 0u);
+    AW_CHECK(tr_gd.aw_source.find("big_gap: [u8 : 70001] section(\".data\") = { ..zero }") != std::string::npos);
+    AW_CHECK(tr_gd.aw_source.find("dat_f_dat") == std::string::npos);
+    AW_CHECK(tr_gd.aw_source.find("[rbp + 12]") != std::string::npos);
+
+    // 6. GAS Intel GCC forms (`DWORD PTR sym[rip]`, `[rbp + 4*8]`, `[rbp + (4+8)]`)
+    const char* gas_intel_gcc = R"(
+    .intel_syntax noprefix
+    .data
+g_var:
+    .long 7
+    .text
+    .globl gcc_intel
+gcc_intel:
+    mov eax, DWORD PTR g_var[rip]
+    mov rcx, QWORD PTR [rbp + 4*8]
+    mov rdx, QWORD PTR [rbp + (4+8)]
+    ret
+)";
+    auto tr_gi = asm2aw::translate(gas_intel_gcc);
+    AW_REQUIRE(tr_gi.ok);
+    AW_CHECK_EQ(tr_gi.stats.insts_skipped, 0u);
+    std::string err;
+    AW_REQUIRE(assemble_aw_source<arch::X86_64>(tr_gi.aw_source, gen::ArchKind::X86_64,
+                                                gen::AbiKind::sysv64, err));
+
+    // 7. GAS AArch64 `adrp x0, .LC0` + `add x0, x0, #:lo12:.LC0`
+    const char* arm_lc0 = R"(
+    .section .rodata
+.LC0:
+    .asciz "hello"
+    .text
+    .globl get_lc0
+get_lc0:
+    adrp x0, .LC0
+    add x0, x0, #:lo12:.LC0
+    ret
+)";
+    auto tr_lc0 = asm2aw::translate(arm_lc0);
+    AW_REQUIRE(tr_lc0.ok);
+    AW_CHECK_EQ(tr_lc0.stats.insts_skipped, 0u);
+    AW_REQUIRE(assemble_aw_source<arch::AArch64>(tr_lc0.aw_source, gen::ArchKind::AArch64,
+                                                 gen::AbiKind::aapcs64, err));
+
+    // 8. armasm64 adversarial `||` empty label + out-of-range `ldp` + `dmb ish` + `AREA |decode_tbl|`
+    const char* arm_adv = R"(
+    AREA |my_decode_tbl|, DATA, READONLY
+tbl DCD 1, 2
+    AREA |.text|, CODE, READONLY
+||
+||:
+    EXPORT arm_ok
+arm_ok PROC
+    dmb ish
+    ldp x29, x30, [sp], #1000
+    ret
+    ENDP
+    END
+)";
+    auto tr_aa = asm2aw::translate(arm_adv);
+    AW_REQUIRE(tr_aa.ok);
+    AW_CHECK(tr_aa.aw_source.find("dmb_ish") != std::string::npos);
+    AW_CHECK(tr_aa.aw_source.find("tbl: [u8 : 8] section(\".rodata\")") != std::string::npos);
+    AW_CHECK_EQ(tr_aa.stats.insts_skipped, 1u);  // out-of-range ldp #1000 rejected cleanly
+    AW_REQUIRE(assemble_aw_source_ex<arch::AArch64>(tr_aa.aw_source, gen::ArchKind::AArch64, "windows",
+                                                    gen::AbiKind::win_arm64, obj::ObjectFormat::COFF64, err));
+
+    // 9. NASM & MASM safety: `[rbp - -8]`, `rep bsf`, `wrt ..gotpcrel`, `SECTION SEG_TEXT`, `STRUCT`, nested DUP
+    const char* nasm_safety = R"(
+bits 64
+default rel
+struc MyS
+    .a resq 1
+endstruc
+SECTION SEG_TEXT
+global nasm_s
+nasm_s:
+    mov rax, [rbp - -8]
+    rep bsf rcx, rdi
+    mov rdx, [rel ext_g wrt ..gotpcrel]
+    ret
+)";
+    AW_CHECK_EQ(asm2aw::detect_dialect(nasm_safety), asm2aw::Dialect::NasmX86_64);
+    auto tr_ns = asm2aw::translate(nasm_safety);
+    AW_REQUIRE(tr_ns.ok);
+    AW_CHECK_EQ(tr_ns.stats.functions_emitted, 1u);
+    AW_CHECK_EQ(tr_ns.stats.insts_translated, 2u);  // mov [rbp + 8], ret
+    AW_CHECK_EQ(tr_ns.stats.insts_skipped, 2u);     // rep bsf, wrt ..gotpcrel
+    AW_CHECK(tr_ns.aw_source.find("[rbp + 8]") != std::string::npos);
+
+    const char* masm_safety = R"(
+Ctx STRUCT
+    f0 QWORD ?
+Ctx ENDS
+COMMENT *
+    ignored block comment with bad tokens
+*
+.DATA
+huge_dup DB 4096 DUP (4096 DUP (0, 0))
+_TEXT SEGMENT 'CODE'
+masm_s PROC
+    mov rax, [rbp][rsi]
+    add rax, [rbp] + 8
+    mov rcx, [rbp - -8]
+    rep bsf rdx, rcx
+    ret
+masm_s ENDP
+_TEXT ENDS
+END
+)";
+    auto tr_ms = asm2aw::translate(masm_safety);
+    AW_REQUIRE(tr_ms.ok);
+    AW_CHECK_EQ(tr_ms.stats.insts_translated, 4u);
+    AW_CHECK_EQ(tr_ms.stats.insts_skipped, 1u);  // rep bsf
+    AW_CHECK(tr_ms.aw_source.find("[rbp + 8]") != std::string::npos);
+}

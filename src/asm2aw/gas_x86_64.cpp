@@ -260,6 +260,12 @@ bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& m
             out = ImmOp{val, {}, false};
             return true;
         }
+        if (imm_s.find("@GOT") != std::string_view::npos ||
+            imm_s.find("@TLS") != std::string_view::npos ||
+            imm_s.find("@TPOFF") != std::string_view::npos) {
+            err = "GOT/TLS relocation unsupported";
+            return false;
+        }
         auto sym = strip_sym_modifier(imm_s);
         if (is_valid_asm_symbol(sym)) {
             out = ImmOp{0, mod.intern(sym), false};
@@ -269,10 +275,19 @@ bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& m
         return false;
     }
 
-    auto lparen = raw.find('(');
-    if (lparen != std::string_view::npos) {
-        auto rparen = raw.rfind(')');
-        if (rparen == std::string_view::npos || rparen < lparen) {
+    auto rparen = raw.rfind(')');
+    if (rparen != std::string_view::npos) {
+        // Match `(` backwards from trailing `)` so parenthesized displacements like `(4+8)(%rbp)` work!
+        int pdepth = 0;
+        std::size_t lparen = std::string_view::npos;
+        for (std::size_t i = rparen; ; --i) {
+            if (raw[i] == ')') ++pdepth;
+            else if (raw[i] == '(') {
+                if (--pdepth == 0) { lparen = i; break; }
+            }
+            if (i == 0) break;
+        }
+        if (lparen == std::string_view::npos) {
             err = "malformed memory operand";
             return false;
         }
@@ -295,8 +310,9 @@ bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& m
                 if (plus != std::string_view::npos) {
                     int64_t off = 0;
                     auto sym = strip_sym_modifier(trim_ws(disp_part.substr(0, plus)));
+                    auto rhs = trim_ws(disp_part.substr(plus + 1));
                     if (is_valid_asm_symbol(sym) &&
-                        parse_int_literal(trim_ws(disp_part.substr(plus + 1)), off)) {
+                        (parse_int_literal(rhs, off) || eval_const_expr(rhs, consts, ExprSyntax::Gas, off))) {
                         mem.symbol = mod.intern(sym);
                         mem.disp = off;
                     } else {
@@ -306,10 +322,11 @@ bool parse_att_operand(std::string_view raw, bool is_branch_target, AsmModule& m
                 } else if (minus != std::string_view::npos) {
                     int64_t off = 0;
                     auto sym = strip_sym_modifier(trim_ws(disp_part.substr(0, minus)));
+                    auto rhs = trim_ws(disp_part.substr(minus + 1));
                     if (is_valid_asm_symbol(sym) &&
-                        parse_int_literal(trim_ws(disp_part.substr(minus)), off)) {
+                        (parse_int_literal(rhs, off) || eval_const_expr(rhs, consts, ExprSyntax::Gas, off))) {
                         mem.symbol = mod.intern(sym);
-                        mem.disp = off;
+                        mem.disp = static_cast<int64_t>(0u - static_cast<uint64_t>(off));
                     } else {
                         err = "complex symbolic displacement";
                         return false;
@@ -470,9 +487,10 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
         return false;
     }
 
-    if (rest.front() == '[') {
+    // Support both `[...]` and GCC `-masm=intel` `sym[rip]` / `-8[rbp]` forms
+    if (auto lbr = rest.find('['); lbr != std::string_view::npos) {
         auto rb = rest.rfind(']');
-        if (rb == std::string_view::npos) {
+        if (rb == std::string_view::npos || rb < lbr) {
             err = "unclosed '[' in memory operand";
             return false;
         }
@@ -480,10 +498,31 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
             err = "trailing tokens after ']'";
             return false;
         }
-        auto inner = trim_ws(rest.substr(1, rb - 1));
+        auto prefix = trim_ws(rest.substr(0, lbr));
+        auto inner = trim_ws(rest.substr(lbr + 1, rb - lbr - 1));
         MemOp mem;
         mem.width = width;
         uint64_t disp_u = 0;
+
+        if (!prefix.empty()) {
+            if (prefix.find("@GOT") != std::string_view::npos ||
+                prefix.find("@TLS") != std::string_view::npos ||
+                prefix.find("@TPOFF") != std::string_view::npos) {
+                err = "GOT/TLS relocation unsupported";
+                return false;
+            }
+            int64_t piv = 0;
+            if (parse_int_literal(prefix, piv) || eval_const_expr(prefix, consts, ExprSyntax::Gas, piv)) {
+                disp_u += static_cast<uint64_t>(piv);
+            } else {
+                auto psym = strip_sym_modifier(prefix);
+                if (!is_valid_asm_symbol(psym)) {
+                    err = "unsupported memory prefix before '['";
+                    return false;
+                }
+                mem.symbol = mod.intern(psym);
+            }
+        }
 
         std::size_t i = 0;
         int64_t sign = 1;
@@ -494,14 +533,31 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
             if (inner[i] == '-') { sign = -sign; ++i; continue; }
 
             std::size_t start = i;
-            while (i < inner.size() && inner[i] != '+' && inner[i] != '-') ++i;
+            int paren = 0;
+            while (i < inner.size()) {
+                char c = inner[i];
+                if (c == '(') ++paren;
+                else if (c == ')') { if (paren > 0) --paren; }
+                else if ((c == '+' || c == '-') && paren == 0) break;
+                ++i;
+            }
             auto term = trim_ws(inner.substr(start, i - start));
             if (term.empty()) continue;
 
             if (term.find("@GOT") != std::string_view::npos ||
-                term.find("@TLS") != std::string_view::npos) {
+                term.find("@TLS") != std::string_view::npos ||
+                term.find("@TPOFF") != std::string_view::npos) {
                 err = "GOT/TLS relocation unsupported";
                 return false;
+            }
+
+            // Evaluate pure constant expressions BEFORE checking `*` so `[rbp + 4*8]` works!
+            int64_t iv = 0;
+            if (parse_int_literal(term, iv) || eval_const_expr(term, consts, ExprSyntax::Gas, iv)) {
+                uint64_t uiv = static_cast<uint64_t>(iv);
+                disp_u = (sign < 0) ? (disp_u - uiv) : (disp_u + uiv);
+                sign = 1;
+                continue;
             }
 
             auto star = term.find('*');
@@ -510,9 +566,9 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
                 auto rhs = trim_ws(term.substr(star + 1));
                 int64_t sc = 1;
                 std::string_view reg_raw;
-                if (parse_int_literal(rhs, sc)) {
+                if (parse_int_literal(rhs, sc) || eval_const_expr(rhs, consts, ExprSyntax::Gas, sc)) {
                     reg_raw = lhs;
-                } else if (parse_int_literal(lhs, sc)) {
+                } else if (parse_int_literal(lhs, sc) || eval_const_expr(lhs, consts, ExprSyntax::Gas, sc)) {
                     reg_raw = rhs;
                 } else {
                     err = "unsupported scaled term";
@@ -534,17 +590,13 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
                 continue;
             }
 
-            int64_t iv = 0;
-            if (parse_int_literal(term, iv) || eval_const_expr(term, consts, ExprSyntax::Gas, iv)) {
-                uint64_t uiv = static_cast<uint64_t>(iv);
-                disp_u = (sign < 0) ? (disp_u - uiv) : (disp_u + uiv);
-                sign = 1;
-                continue;
-            }
-
             char buf[64];
             std::string_view lo = lower_short(term, buf);
             if (lo == "rip") {
+                if (sign < 0) {
+                    err = "negative rip term unsupported";
+                    return false;
+                }
                 mem.rip_rel = true;
                 sign = 1;
                 continue;
@@ -590,6 +642,9 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
             mem.symbol = mod.intern(sym);
             sign = 1;
         }
+        if (!mem.symbol.empty() && mem.base.empty() && mem.index.empty()) {
+            mem.rip_rel = true;
+        }
         mem.disp = static_cast<int64_t>(disp_u);
         out = mem;
         return true;
@@ -631,10 +686,24 @@ bool parse_intel_operand(std::string_view raw, bool is_branch_target, AsmModule&
         return true;
     }
 
+    if (rest.find("@GOT") != std::string_view::npos ||
+        rest.find("@TLS") != std::string_view::npos ||
+        rest.find("@TPOFF") != std::string_view::npos) {
+        err = "GOT/TLS relocation unsupported";
+        return false;
+    }
     auto sym = strip_sym_modifier(rest);
     if (!is_valid_asm_symbol(sym)) {
         err = "unsupported operand";
         return false;
+    }
+    if (width != MemWidth::None) {
+        MemOp mem;
+        mem.width = width;
+        mem.rip_rel = true;
+        mem.symbol = mod.intern(sym);
+        out = mem;
+        return true;
     }
     out = ImmOp{0, mod.intern(sym), false};
     return true;
@@ -710,8 +779,8 @@ NormalizedMn normalize_x86_mnemonic(std::string_view raw_mn, bool att_mode, bool
     if (m == "jnle") return {"jg", MemWidth::None, true, false};
     if (m == "setz") return {"sete", MemWidth::None, true, false};
     if (m == "setnz") return {"setne", MemWidth::None, true, false};
-    if (m == "cmovz" || m == "cmoveq") return {"cmove", MemWidth::None, true, false};
-    if (m == "cmovnz" || m == "cmovneq") return {"cmovne", MemWidth::None, true, false};
+    if (m == "cmovz" || m == "cmoveq" || m == "cmovzq") return {"cmove", MemWidth::None, true, false};
+    if (m == "cmovnz" || m == "cmovneq" || m == "cmovnzq") return {"cmovne", MemWidth::None, true, false};
 
     if (att_mode && m == "movq") {
         return {"mov", MemWidth::Qword, true, false};

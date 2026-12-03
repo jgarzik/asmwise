@@ -88,8 +88,9 @@ std::string_view lookup_x86_gpr64_canon(std::string_view lo) noexcept {
     return {};
 }
 
-// Strip `wrt ..plt`, `wrt ..gotpcrel`, etc. from a NASM symbol/expression.
-std::string_view strip_wrt(std::string_view s) noexcept {
+// Handle NASM `wrt ..<reloc>` modifiers: strip `wrt ..plt` on branch targets,
+// reject GOT/TLS relocations (`wrt ..got`, `wrt ..gotpcrel`, `wrt ..gottpoff`, `wrt ..tls*`).
+bool handle_wrt(std::string_view& s, bool allow_plt) noexcept {
     s = trim_ws(s);
     for (std::size_t i = 0; i + 4 <= s.size(); ++i) {
         char c0 = s[i];
@@ -101,10 +102,17 @@ std::string_view strip_wrt(std::string_view s) noexcept {
             (s[j + 1] == 'r' || s[j + 1] == 'R') &&
             (s[j + 2] == 't' || s[j + 2] == 'T') &&
             (s[j + 3] == ' ' || s[j + 3] == '\t')) {
-            return trim_ws(s.substr(0, i));
+            std::string_view rel = trim_ws(s.substr(j + 3));
+            char rbuf[64];
+            std::string_view rlo = lower_short(rel, rbuf);
+            if (allow_plt && rlo == "..plt") {
+                s = trim_ws(s.substr(0, i));
+                return true;
+            }
+            return false;
         }
     }
-    return s;
+    return true;
 }
 
 bool consume_kw_prefix(std::string_view& s, std::string_view kw) noexcept {
@@ -200,7 +208,10 @@ bool parse_nasm_operand(std::string_view raw, bool is_branch_target, bool defaul
                 break;
             }
         }
-        inner = strip_wrt(inner);
+        if (!handle_wrt(inner, false)) {
+            err = "GOT/TLS wrt relocation unsupported";
+            return false;
+        }
 
         // Split inner expression by top-level `+` and `-` (respecting parentheses)
         uint64_t disp_u = 0;
@@ -209,8 +220,8 @@ bool parse_nasm_operand(std::string_view raw, bool is_branch_target, bool defaul
         while (i < inner.size()) {
             while (i < inner.size() && (inner[i] == ' ' || inner[i] == '\t')) ++i;
             if (i >= inner.size()) break;
-            if (inner[i] == '+') { sign = 1; ++i; continue; }
-            if (inner[i] == '-') { sign = -1; ++i; continue; }
+            if (inner[i] == '+') { ++i; continue; }
+            if (inner[i] == '-') { sign = -sign; ++i; continue; }
             std::size_t start = i;
             int paren = 0;
             while (i < inner.size()) {
@@ -269,6 +280,10 @@ bool parse_nasm_operand(std::string_view raw, bool is_branch_target, bool defaul
             char buf[64];
             std::string_view lo = lower_short(term, buf);
             if (lo == "rip") {
+                if (sign < 0) {
+                    err = "negative rip term unsupported";
+                    return false;
+                }
                 mem.rip_rel = true;
                 sign = 1;
                 continue;
@@ -340,7 +355,10 @@ bool parse_nasm_operand(std::string_view raw, bool is_branch_target, bool defaul
         return true;
     }
 
-    rest = strip_wrt(rest);
+    if (!handle_wrt(rest, is_branch_target)) {
+        err = "GOT/TLS wrt relocation unsupported";
+        return false;
+    }
     if (is_branch_target) {
         if (!is_valid_asm_symbol(rest)) {
             err = "invalid branch target symbol";
@@ -408,19 +426,13 @@ NasmNormMn normalize_nasm_mnemonic(std::string_view raw_mn, bool has_lock, bool 
 
 // Parse NASM data directive (`db`/`dw`/`dd`/`dq`/`resb`/`resw`/`resd`/`resq`/`times`)
 bool handle_nasm_data(std::string_view kw_lo, std::string_view arg, std::size_t cur_data_idx,
-                      AsmModule& mod, const StringMap<int64_t>& consts) {
-    constexpr std::size_t kMaxDataBuf = 4u * 1024u * 1024u;
+                      AsmModule& mod, const StringMap<int64_t>& consts, int depth = 0,
+                      uint32_t* work_budget = nullptr) {
+    uint32_t local_budget = 16384;
+    if (!work_budget) work_budget = &local_budget;
+    if (depth > 8 || *work_budget == 0) return false;
     if (cur_data_idx >= mod.data_items.size()) return false;
     auto& di = mod.data_items[cur_data_idx];
-
-    auto flush_zeros = [&]() {
-        if (di.zero_bytes > 0) {
-            if (di.bytes.size() + di.zero_bytes <= kMaxDataBuf) {
-                di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(di.zero_bytes), 0);
-                di.zero_bytes = 0;
-            }
-        }
-    };
 
     if (kw_lo == "times") {
         // `times <count> <db|dw|dd|dq|resb|...> <rest>`
@@ -430,7 +442,6 @@ bool handle_nasm_data(std::string_view kw_lo, std::string_view arg, std::size_t 
         std::string_view tail = trim_ws(arg.substr(sp + 1));
         int64_t count = 0;
         if (!eval_const_expr(count_sv, consts, ExprSyntax::Nasm, count) || count <= 0) return true;
-        if (count > 16384) count = 16384;
 
         std::size_t sp2 = tail.find_first_of(" \t");
         std::string_view sub_kw = (sp2 == std::string_view::npos) ? tail : tail.substr(0, sp2);
@@ -443,19 +454,22 @@ bool handle_nasm_data(std::string_view kw_lo, std::string_view arg, std::size_t 
             sub_arg.find(',') == std::string_view::npos) {
             int64_t v = 0;
             if (eval_const_expr(sub_arg, consts, ExprSyntax::Nasm, v) && v == 0) {
-                std::size_t elem = (sub_lo == "db") ? 1 : (sub_lo == "dw") ? 2 : (sub_lo == "dd") ? 4 : 8;
-                di.zero_bytes += static_cast<uint64_t>(count) * elem;
+                uint64_t elem = (sub_lo == "db") ? 1u : (sub_lo == "dw") ? 2u : (sub_lo == "dd") ? 4u : 8u;
+                uint64_t ucnt = static_cast<uint64_t>(count);
+                uint64_t total = (ucnt > kMaxDataTotalBytes / elem) ? kMaxDataTotalBytes : (ucnt * elem);
+                append_data_zeros(di, total);
                 return true;
             }
         }
-        for (int64_t i = 0; i < count; ++i) {
-            if (!handle_nasm_data(sub_lo, sub_arg, cur_data_idx, mod, consts)) break;
-            if (di.bytes.size() >= kMaxDataBuf) break;
+        int64_t capped = std::min<int64_t>(count, static_cast<int64_t>(*work_budget));
+        for (int64_t i = 0; i < capped && *work_budget > 0; ++i) {
+            --(*work_budget);
+            if (!handle_nasm_data(sub_lo, sub_arg, cur_data_idx, mod, consts, depth + 1, work_budget)) break;
         }
         return true;
     }
 
-    std::size_t res_elem = 0;
+    uint64_t res_elem = 0;
     if (kw_lo == "resb") res_elem = 1;
     else if (kw_lo == "resw") res_elem = 2;
     else if (kw_lo == "resd") res_elem = 4;
@@ -464,7 +478,9 @@ bool handle_nasm_data(std::string_view kw_lo, std::string_view arg, std::size_t 
     if (res_elem > 0) {
         int64_t cnt = 0;
         if (eval_const_expr(arg, consts, ExprSyntax::Nasm, cnt) && cnt > 0) {
-            di.zero_bytes += static_cast<uint64_t>(cnt) * res_elem;
+            uint64_t ucnt = static_cast<uint64_t>(cnt);
+            uint64_t total = (ucnt > kMaxDataTotalBytes / res_elem) ? kMaxDataTotalBytes : (ucnt * res_elem);
+            append_data_zeros(di, total);
         }
         return true;
     }
@@ -478,43 +494,35 @@ bool handle_nasm_data(std::string_view kw_lo, std::string_view arg, std::size_t 
 
     std::vector<std::string_view> items;
     split_nasm_csv(arg, items);
+    std::vector<uint8_t> tmp;
     for (std::string_view tok : items) {
         if (tok.empty()) continue;
         if (tok.size() >= 2 &&
             ((tok.front() == '"' && tok.back() == '"') ||
              (tok.front() == '\'' && tok.back() == '\'') ||
              (tok.front() == '`' && tok.back() == '`'))) {
-            flush_zeros();
+            tmp.clear();
             if (tok.front() == '`') {
-                // Backtick strings in NASM support C escapes; reuse parse_quoted_bytes via temp '"'
                 std::string q;
                 q.reserve(tok.size());
                 q.push_back('"');
                 q.append(tok.substr(1, tok.size() - 2));
                 q.push_back('"');
-                parse_quoted_bytes(q, di.bytes);
+                parse_quoted_bytes(q, tmp);
             } else {
-                // Single/double quoted NASM strings are raw literal bytes
                 for (std::size_t i = 1; i + 1 < tok.size(); ++i) {
-                    if (di.bytes.size() < kMaxDataBuf) {
-                        di.bytes.push_back(static_cast<uint8_t>(tok[i]));
-                    }
+                    tmp.push_back(static_cast<uint8_t>(tok[i]));
                 }
             }
+            if (elem_sz > 1 && (tmp.size() % elem_sz) != 0) {
+                tmp.resize(tmp.size() + (elem_sz - (tmp.size() % elem_sz)), 0u);
+            }
+            append_data_bytes(di, tmp);
             continue;
         }
         int64_t v = 0;
         (void)eval_const_expr(tok, consts, ExprSyntax::Nasm, v);
-        if (v == 0 && di.bytes.empty()) {
-            di.zero_bytes += elem_sz;
-        } else {
-            flush_zeros();
-            if (di.bytes.size() + elem_sz <= kMaxDataBuf) {
-                append_le_uint(di.bytes, static_cast<uint64_t>(v), elem_sz);
-            } else {
-                di.zero_bytes += elem_sz;
-            }
-        }
+        append_data_le_uint(di, static_cast<uint64_t>(v), elem_sz);
     }
     return true;
 }
@@ -538,6 +546,8 @@ public:
         constexpr std::size_t kNone = ~std::size_t{0};
         std::unordered_set<std::string_view> globals;
         bool in_text = true;
+        bool in_struc = false;
+        bool pending_lock = false;
         bool default_rel = false;
         std::string_view cur_data_sec = ".rodata";
         bool cur_data_mut = false;
@@ -587,6 +597,15 @@ public:
                 if (stmt.empty()) continue;
             }
 
+            if (in_struc) {
+                char sb[64];
+                std::size_t sp_s = stmt.find_first_of(" \t");
+                std::string_view sw = lower_short(sp_s == std::string_view::npos ? stmt : stmt.substr(0, sp_s), sb);
+                if (sw == "endstruc" || sw == "iend") in_struc = false;
+                ++stats.directives_skipped;
+                continue;
+            }
+
             // Handle leading labels with `:`
             while (!stmt.empty()) {
                 std::size_t colon = std::string_view::npos;
@@ -614,8 +633,15 @@ public:
                     mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
                     ++stats.labels_emitted;
                 } else {
-                    // Check if already a global or starts a new function
-                    start_fn(lbl);
+                    std::string_view ilbl = mod.intern(lbl);
+                    if (cur_fn_idx == kNone || globals.contains(ilbl)) {
+                        start_fn(lbl);
+                    } else {
+                        AsmLabel al;
+                        al.name = ilbl;
+                        mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
+                        ++stats.labels_emitted;
+                    }
                 }
             }
             if (stmt.empty()) continue;
@@ -633,13 +659,16 @@ public:
                 std::size_t sp2 = rest.find_first_of(" \t,");
                 std::string_view sec = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
                 std::string sec_lo = to_lower_ascii(sec);
+                std::string rest_lo = to_lower_ascii(rest);
                 if (sec_lo.find("__text") != std::string::npos || sec_lo.find("__data") != std::string::npos) {
                     mod.detected_os = TargetOs::MacOS;
                 }
                 if (sec_lo.find(".pdata") != std::string::npos || sec_lo.find(".xdata") != std::string::npos) {
                     mod.detected_os = TargetOs::Windows;
                 }
-                if (sec_lo.starts_with(".text") || sec_lo == "code" || sec_lo.find("__text") != std::string::npos) {
+                if (sec_lo.starts_with(".text") || sec_lo == "code" || sec_lo == "seg_text" ||
+                    sec_lo.ends_with("_text") || sec_lo.find("__text") != std::string::npos ||
+                    rest_lo.find(" exec") != std::string::npos) {
                     in_text = true;
                     cur_data_idx = kNone;
                 } else {
@@ -692,10 +721,15 @@ public:
                 continue;
             }
 
+            if (kw_lo == "struc" || kw_lo == "istruc") {
+                ++stats.directives_skipped;
+                in_struc = true;
+                continue;
+            }
             if (kw_lo == "extern" || kw_lo == "bits" || kw_lo == "use64" || kw_lo == "use32" ||
                 kw_lo == "cpu" || kw_lo == "align" || kw_lo == "alignb" || kw_lo == "org" ||
-                kw_lo == "static" || kw_lo == "absolute" || kw_lo == "struc" || kw_lo == "endstruc" ||
-                kw_lo == "istruc" || kw_lo == "iend" || kw_lo == "at" || kw_lo == "warning" ||
+                kw_lo == "static" || kw_lo == "absolute" || kw_lo == "endstruc" ||
+                kw_lo == "iend" || kw_lo == "at" || kw_lo == "warning" ||
                 kw_lo == "pragma" || kw_lo == "map") {
                 ++stats.directives_skipped;
                 continue;
@@ -743,18 +777,27 @@ public:
             }
 
             // Instruction prefixes
-            bool has_lock = false;
+            bool has_lock = pending_lock;
+            pending_lock = false;
             bool has_rep = false;
+            bool has_repne = false;
             std::string_view raw_mn = tok1;
             std::string_view ops_str = rest;
+            bool standalone_lock = false;
             while (true) {
                 char pbuf[64];
                 std::string_view plo = lower_short(raw_mn, pbuf);
                 if (plo == "lock") {
                     has_lock = true;
-                } else if (plo == "rep" || plo == "repe" || plo == "repz" || plo == "repne" || plo == "repnz") {
+                    if (ops_str.empty()) {
+                        standalone_lock = true;
+                        break;
+                    }
+                } else if (plo == "rep" || plo == "repe" || plo == "repz") {
                     has_rep = true;
-                } else if (plo == "bnd" || plo == "notrack" || plo == "o16" || plo == "o32" || plo == "o64") {
+                } else if (plo == "repne" || plo == "repnz") {
+                    has_repne = true;
+                } else if (plo == "bnd" || plo == "notrack") {
                     // ignore hint prefix
                 } else {
                     break;
@@ -764,10 +807,14 @@ public:
                 raw_mn = (sp2 == std::string_view::npos) ? ops_str : ops_str.substr(0, sp2);
                 ops_str = (sp2 == std::string_view::npos) ? std::string_view{} : trim_ws(ops_str.substr(sp2 + 1));
             }
+            if (standalone_lock) {
+                pending_lock = true;
+                continue;
+            }
 
             if (cur_fn_idx == kNone) start_fn("asm_entry");
 
-            // Handle `times N nop` in `.text`
+            // Handle `times N nop` in `.text`; record unsupported `times` as skipped
             {
                 char tbuf[64];
                 if (lower_short(raw_mn, tbuf) == "times") {
@@ -789,6 +836,12 @@ public:
                             }
                         }
                     }
+                    AsmInst bad;
+                    if (keep_raw) bad.raw_line = mod.intern(stmt);
+                    bad.mnemonic = "times";
+                    bad.supported = false;
+                    bad.skip_reason = "unsupported times in .text";
+                    mod.functions[cur_fn_idx].items.push_back(AsmItem{bad});
                     continue;
                 }
             }
@@ -796,9 +849,16 @@ public:
             AsmInst inst;
             if (keep_raw) inst.raw_line = mod.intern(stmt);
 
-            auto norm = normalize_nasm_mnemonic(raw_mn, has_lock, has_rep, mod);
+            auto norm = normalize_nasm_mnemonic(raw_mn, has_lock, has_rep && !has_repne, mod);
             inst.mnemonic = norm.mn;
             inst.normalized = norm.normalized;
+
+            if ((has_rep || has_repne) && inst.mnemonic != "ret" && inst.mnemonic != "pause") {
+                inst.supported = false;
+                inst.skip_reason = "rep/repne prefix unsupported";
+                mod.functions[cur_fn_idx].items.push_back(AsmItem{inst});
+                continue;
+            }
 
             bool is_branch = (inst.mnemonic == "jmp" || inst.mnemonic == "call" ||
                               (inst.mnemonic.size() >= 2 && inst.mnemonic[0] == 'j'));

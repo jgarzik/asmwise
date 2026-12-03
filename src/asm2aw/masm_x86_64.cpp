@@ -162,39 +162,45 @@ bool parse_masm_operand(std::string_view raw, bool is_branch_target,
         return false;
     }
 
-    // Memory operand: `[...]` or `sym[...]` or `disp[...]`
-    if (auto lbr = rest.find('['); lbr != std::string_view::npos && rest.back() == ']') {
-        std::string_view prefix = trim_ws(rest.substr(0, lbr));
-        std::string_view inner = trim_ws(rest.substr(lbr + 1, rest.size() - lbr - 2));
-        if (inner.find(':') != std::string_view::npos) {
-            err = "segment override inside brackets unsupported";
+    // Memory operand: `[...]`, `sym[...]`, `[rbp][rsi]`, `[rbp] + 8`, `sym+8[rcx]`
+    if (rest.find('[') != std::string_view::npos && rest.find(']') != std::string_view::npos) {
+        if (rest.find(':') != std::string_view::npos) {
+            err = "segment override memory operand unsupported";
             return false;
         }
+        // Flatten `[...]` groups into additive expression terms (`a[b][c]+d` -> `a + b + c + d`)
+        std::string flat;
+        flat.reserve(rest.size() + 8);
+        int bdepth = 0;
+        for (char c : rest) {
+            if (c == '[') {
+                ++bdepth;
+                if (!flat.empty() && flat.back() != '+' && flat.back() != '-') flat.push_back('+');
+            } else if (c == ']') {
+                if (bdepth == 0) { err = "unbalanced brackets"; return false; }
+                --bdepth;
+            } else {
+                flat.push_back(c);
+            }
+        }
+        if (bdepth != 0) {
+            err = "unbalanced brackets";
+            return false;
+        }
+        std::string_view inner = trim_ws(flat);
 
         MemOp mem;
         mem.width = width;
         uint64_t disp_u = 0;
 
-        if (!prefix.empty()) {
-            int64_t piv = 0;
-            if (parse_int_literal(prefix, piv) || eval_const_expr(prefix, consts, ExprSyntax::Masm, piv)) {
-                disp_u += static_cast<uint64_t>(piv);
-            } else if (is_valid_asm_symbol(prefix)) {
-                mem.symbol = mod.intern(prefix);
-            } else {
-                err = "unsupported memory prefix before brackets";
-                return false;
-            }
-        }
-
-        // Split inner by top-level `+` and `-` (respecting parentheses)
+        // Split flattened memory expression by top-level `+` and `-` (respecting parentheses)
         std::size_t i = 0;
         int sign = 1;
         while (i < inner.size()) {
             while (i < inner.size() && (inner[i] == ' ' || inner[i] == '\t')) ++i;
             if (i >= inner.size()) break;
-            if (inner[i] == '+') { sign = 1; ++i; continue; }
-            if (inner[i] == '-') { sign = -1; ++i; continue; }
+            if (inner[i] == '+') { ++i; continue; }
+            if (inner[i] == '-') { sign = -sign; ++i; continue; }
             std::size_t start = i;
             int paren = 0;
             while (i < inner.size()) {
@@ -252,6 +258,10 @@ bool parse_masm_operand(std::string_view raw, bool is_branch_target,
             char buf[64];
             std::string_view lo = lower_short(term, buf);
             if (lo == "rip") {
+                if (sign < 0) {
+                    err = "negative rip term unsupported";
+                    return false;
+                }
                 mem.rip_rel = true;
                 sign = 1;
                 continue;
@@ -379,7 +389,7 @@ MasmNormMn normalize_masm_mnemonic(std::string_view raw_mn, bool has_lock, bool 
         return {mod.intern(tmp), true};
     }
 
-    if (m == "retn" || m == "retf") return {"ret", true};
+    if (m == "retn") return {"ret", true};
     if (m == "movabs") return {"mov", true};
     if (m == "sal") return {"shl", true};
     if (m == "jc") return {"jb", true};
@@ -420,21 +430,17 @@ std::size_t masm_data_elem_size(std::string_view lo) noexcept {
 
 // Recursively append MASM data item(s), including `N DUP (expr_list)` and `?`
 void append_masm_data_items(std::string_view arg, std::size_t elem_sz, AsmDataItem& di,
-                            const StringMap<int64_t>& consts, int depth = 0) {
-    constexpr std::size_t kMaxDataBuf = 4u * 1024u * 1024u;
-    if (depth > 8) return;
-
-    auto flush_zeros = [&]() {
-        if (di.zero_bytes > 0 && di.bytes.size() + di.zero_bytes <= kMaxDataBuf) {
-            di.bytes.insert(di.bytes.end(), static_cast<std::size_t>(di.zero_bytes), 0);
-            di.zero_bytes = 0;
-        }
-    };
+                            const StringMap<int64_t>& consts, int depth = 0,
+                            uint32_t* work_budget = nullptr) {
+    uint32_t local_budget = 16384;
+    if (!work_budget) work_budget = &local_budget;
+    if (depth > 8 || *work_budget == 0) return;
 
     std::vector<std::string_view> items;
     split_masm_csv(arg, items);
+    std::vector<uint8_t> tmp;
     for (std::string_view tok : items) {
-        if (tok.empty()) continue;
+        if (tok.empty() || *work_budget == 0) continue;
 
         // Check for `<count> DUP (<inner>)` (case-insensitive `dup`, optional spaces before `(`)
         std::size_t dup_pos = std::string_view::npos;
@@ -457,62 +463,57 @@ void append_masm_data_items(std::string_view arg, std::size_t elem_sz, AsmDataIt
             std::string_view inner = trim_ws(tok.substr(lp + 1, tok.size() - lp - 2));
             int64_t count = 0;
             if (eval_const_expr(cnt_sv, consts, ExprSyntax::Masm, count) && count > 0) {
+                uint64_t ucnt = static_cast<uint64_t>(count);
+                uint64_t total = (ucnt > kMaxDataTotalBytes / elem_sz) ? kMaxDataTotalBytes : (ucnt * elem_sz);
                 if (inner == "?" || inner == "0") {
-                    di.zero_bytes += static_cast<uint64_t>(count) * elem_sz;
+                    append_data_zeros(di, total);
                     continue;
                 }
                 int64_t single_v = 0;
                 if (inner.find(',') == std::string_view::npos &&
                     eval_const_expr(inner, consts, ExprSyntax::Masm, single_v)) {
                     if (single_v == 0) {
-                        di.zero_bytes += static_cast<uint64_t>(count) * elem_sz;
-                    } else {
-                        flush_zeros();
-                        int64_t capped = std::min<int64_t>(count, 16384);
-                        for (int64_t k = 0; k < capped && di.bytes.size() + elem_sz <= kMaxDataBuf; ++k) {
-                            append_le_uint(di.bytes, static_cast<uint64_t>(single_v),
-                                           std::min<std::size_t>(elem_sz, 8));
-                            if (elem_sz == 16) append_le_uint(di.bytes, 0, 8);
+                        append_data_zeros(di, total);
+                    } else if (flush_data_zeros(di) &&
+                               ucnt <= (kMaxDataLiteralBytes - di.bytes.size()) / elem_sz) {
+                        for (uint64_t k = 0; k < ucnt; ++k) {
+                            append_data_le_uint(di, static_cast<uint64_t>(single_v), elem_sz);
                         }
+                    } else {
+                        di.truncated = true;
+                        append_data_zeros(di, total);
                     }
                     continue;
                 }
-                int64_t capped = std::min<int64_t>(count, 4096);
-                for (int64_t k = 0; k < capped && di.bytes.size() < kMaxDataBuf; ++k) {
-                    append_masm_data_items(inner, elem_sz, di, consts, depth + 1);
+                int64_t capped = std::min<int64_t>(count, static_cast<int64_t>(*work_budget));
+                for (int64_t k = 0; k < capped && *work_budget > 0; ++k) {
+                    --(*work_budget);
+                    append_masm_data_items(inner, elem_sz, di, consts, depth + 1, work_budget);
                 }
             }
             continue;
         }
 
         if (tok == "?") {
-            di.zero_bytes += elem_sz;
+            append_data_zeros(di, elem_sz);
             continue;
         }
         if (tok.size() >= 2 &&
             ((tok.front() == '"' && tok.back() == '"') ||
              (tok.front() == '\'' && tok.back() == '\''))) {
-            flush_zeros();
+            tmp.clear();
             for (std::size_t i = 1; i + 1 < tok.size(); ++i) {
-                if (di.bytes.size() < kMaxDataBuf) {
-                    di.bytes.push_back(static_cast<uint8_t>(tok[i]));
-                }
+                tmp.push_back(static_cast<uint8_t>(tok[i]));
             }
+            if (elem_sz > 1 && (tmp.size() % elem_sz) != 0) {
+                tmp.resize(tmp.size() + (elem_sz - (tmp.size() % elem_sz)), 0u);
+            }
+            append_data_bytes(di, tmp);
             continue;
         }
         int64_t v = 0;
         (void)eval_const_expr(tok, consts, ExprSyntax::Masm, v);
-        if (v == 0 && di.bytes.empty()) {
-            di.zero_bytes += elem_sz;
-        } else {
-            flush_zeros();
-            if (di.bytes.size() + elem_sz <= kMaxDataBuf) {
-                append_le_uint(di.bytes, static_cast<uint64_t>(v), std::min<std::size_t>(elem_sz, 8));
-                if (elem_sz == 16) append_le_uint(di.bytes, 0, 8);
-            } else {
-                di.zero_bytes += elem_sz;
-            }
-        }
+        append_data_le_uint(di, static_cast<uint64_t>(v), elem_sz);
     }
 }
 
@@ -531,6 +532,9 @@ public:
         std::unordered_set<std::string_view> globals;
         bool in_text = true;
         bool in_proc = false;
+        bool in_struc = false;
+        bool pending_lock = false;
+        char comment_delim = 0;
         std::string_view cur_data_sec = ".rodata";
         bool cur_data_mut = false;
         std::size_t cur_fn_idx = kNone;
@@ -570,8 +574,23 @@ public:
             ++stats.lines_read;
 
             if (!raw_line.empty() && raw_line.back() == '\r') raw_line.remove_suffix(1);
+            if (comment_delim != 0) {
+                if (raw_line.find(comment_delim) != std::string_view::npos) comment_delim = 0;
+                continue;
+            }
             std::string_view stmt = trim_ws(strip_masm_comment(raw_line));
             if (stmt.empty()) continue;
+
+            if (in_struc) {
+                std::size_t sp_s1 = stmt.find_first_of(" \t");
+                std::string_view s_rest = (sp_s1 == std::string_view::npos) ? std::string_view{} : trim_ws(stmt.substr(sp_s1 + 1));
+                std::size_t sp_s2 = s_rest.find_first_of(" \t");
+                std::string_view s_t2 = (sp_s2 == std::string_view::npos) ? s_rest : s_rest.substr(0, sp_s2);
+                char sb[64];
+                if (lower_short(s_t2, sb) == "ends" || lower_short(stmt, sb) == "ends") in_struc = false;
+                ++stats.directives_skipped;
+                continue;
+            }
 
             // Handle leading labels (`lbl:`, `lbl::`, `@@:`)
             while (!stmt.empty()) {
@@ -671,11 +690,12 @@ public:
             // Full segment directives: `name SEGMENT ...` / `name ENDS`
             if (lo2 == "segment") {
                 ++stats.directives_skipped;
-                std::string full_lo = to_lower_ascii(stmt);
-                if (lo1.find("text") != std::string_view::npos ||
-                    lo1.find("code") != std::string_view::npos ||
-                    full_lo.find("'code'") != std::string::npos ||
-                    full_lo.find("\"code\"") != std::string::npos) {
+                std::string full_lo = to_lower_ascii(rest2);
+                bool is_code_seg = (lo1 == "_text" || lo1 == ".text" || lo1 == "text" || lo1 == "code" ||
+                                    lo1 == "_code" || lo1 == ".code" ||
+                                    full_lo.find("'code'") != std::string::npos ||
+                                    full_lo.find("\"code\"") != std::string::npos);
+                if (is_code_seg) {
                     in_text = true;
                     cur_data_idx = kNone;
                 } else {
@@ -733,8 +753,12 @@ public:
                 cur_fn_idx = kNone;
                 continue;
             }
-            if (lo2 == "proto" || lo2 == "label" || lo2 == "struct" || lo2 == "struc" ||
-                lo2 == "union" || lo2 == "typedef") {
+            if (lo2 == "struct" || lo2 == "struc" || lo2 == "union") {
+                ++stats.directives_skipped;
+                in_struc = true;
+                continue;
+            }
+            if (lo2 == "proto" || lo2 == "label" || lo2 == "typedef") {
                 ++stats.directives_skipped;
                 continue;
             }
@@ -762,13 +786,23 @@ public:
                 }
                 continue;
             }
+            if (lo1 == "comment") {
+                ++stats.directives_skipped;
+                if (!rest1.empty()) {
+                    char d = rest1.front();
+                    if (rest1.substr(1).find(d) == std::string_view::npos) {
+                        comment_delim = d;
+                    }
+                }
+                continue;
+            }
             if (lo1 == "extern" || lo1 == "extrn" || lo1 == "externdef" || lo1 == "option" ||
                 lo1 == "includelib" || lo1 == "include" || lo1 == "title" || lo1 == "subtitle" ||
                 lo1 == "page" || lo1 == "align" || lo1 == "even" || lo1 == "assume" ||
                 lo1 == ".pushreg" || lo1 == ".allocstack" || lo1 == ".setframe" ||
                 lo1 == ".savereg" || lo1 == ".savexmm128" || lo1 == ".endprolog" ||
                 lo1 == ".pushframe" || lo1 == ".model" || lo1 == ".safeseh" ||
-                lo1 == ".list" || lo1 == ".nolist" || lo1 == ".radix" || lo1 == "comment") {
+                lo1 == ".list" || lo1 == ".nolist" || lo1 == ".radix") {
                 ++stats.directives_skipped;
                 continue;
             }
@@ -790,8 +824,11 @@ public:
             }
 
             // Instruction prefixes
-            bool has_lock = false;
+            bool has_lock = pending_lock;
+            pending_lock = false;
             bool has_rep = false;
+            bool has_repne = false;
+            bool standalone_lock = false;
             std::string_view raw_mn = tok1;
             std::string_view ops_str = rest1;
             while (true) {
@@ -799,8 +836,14 @@ public:
                 std::string_view plo = lower_short(raw_mn, pbuf);
                 if (plo == "lock") {
                     has_lock = true;
-                } else if (plo == "rep" || plo == "repe" || plo == "repz" || plo == "repne" || plo == "repnz") {
+                    if (ops_str.empty()) {
+                        standalone_lock = true;
+                        break;
+                    }
+                } else if (plo == "rep" || plo == "repe" || plo == "repz") {
                     has_rep = true;
+                } else if (plo == "repne" || plo == "repnz") {
+                    has_repne = true;
                 } else {
                     break;
                 }
@@ -809,15 +852,26 @@ public:
                 raw_mn = (sp == std::string_view::npos) ? ops_str : ops_str.substr(0, sp);
                 ops_str = (sp == std::string_view::npos) ? std::string_view{} : trim_ws(ops_str.substr(sp + 1));
             }
+            if (standalone_lock) {
+                pending_lock = true;
+                continue;
+            }
 
             if (cur_fn_idx == kNone) start_fn("asm_entry");
 
             AsmInst inst;
             if (keep_raw) inst.raw_line = mod.intern(stmt);
 
-            auto norm = normalize_masm_mnemonic(raw_mn, has_lock, has_rep, mod);
+            auto norm = normalize_masm_mnemonic(raw_mn, has_lock, has_rep && !has_repne, mod);
             inst.mnemonic = norm.mn;
             inst.normalized = norm.normalized;
+
+            if ((has_rep || has_repne) && inst.mnemonic != "ret" && inst.mnemonic != "pause") {
+                inst.supported = false;
+                inst.skip_reason = "rep/repne prefix unsupported";
+                mod.functions[cur_fn_idx].items.push_back(AsmItem{inst});
+                continue;
+            }
 
             bool is_branch = (inst.mnemonic == "jmp" || inst.mnemonic == "call" ||
                               (inst.mnemonic.size() >= 2 && inst.mnemonic[0] == 'j'));
