@@ -497,12 +497,13 @@ l_str:
     if (!ok) std::fprintf(stderr, "Darwin x64 error:\n%s\n%s\n", err.c_str(), tr_mac64.aw_source.c_str());
     AW_REQUIRE(ok);
 
-    // 3. Apple Darwin Mach-O AArch64 (@PAGE / @PAGEOFF + auto apple_arm64 ABI)
+    // 3. Apple Darwin Mach-O AArch64 (@PAGE / @PAGEOFF + `;` comments + auto apple_arm64 ABI)
     const char* darwin_arm64 = R"(
     .section __TEXT,__text,regular,pure_instructions
     .globl _mac_arm
 _mac_arm:
-    adrp x0, _mac_tbl@PAGE
+    ; Apple Darwin semicolon comment must not be parsed as instruction
+    adrp x0, _mac_tbl@PAGE ; trailing Darwin comment
     add x0, x0, _mac_tbl@PAGEOFF
     ldr x0, [x0]
     ret
@@ -612,6 +613,19 @@ nasm_demo:
         }
     }
     AW_CHECK(found_consts);
+
+    // Ensure NASM files with `%include`, wide-spaced `BITS    64`, and English words in comments
+    // ("public", "proc") still auto-detect as NASM rather than MASM.
+    const char* nasm_with_comments = R"(
+; This file is public domain for the proc check
+%include "common.inc"
+    SECTION     SEG_TEXT
+    BITS        64
+foo:
+    mov rax, rdi
+    ret
+)";
+    AW_CHECK_EQ(asm2aw::detect_dialect(nasm_with_comments), asm2aw::Dialect::NasmX86_64);
 }
 
 AW_TEST(asm2aw, masm_x86_64_roundtrip) {

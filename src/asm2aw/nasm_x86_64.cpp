@@ -612,6 +612,7 @@ public:
                     AsmLabel al;
                     al.name = mod.intern(lbl);
                     mod.functions[cur_fn_idx].items.push_back(AsmItem{al});
+                    ++stats.labels_emitted;
                 } else {
                     // Check if already a global or starts a new function
                     start_fn(lbl);
@@ -628,6 +629,7 @@ public:
 
             // Section / segment directives
             if (kw_lo == "section" || kw_lo == "segment") {
+                ++stats.directives_skipped;
                 std::size_t sp2 = rest.find_first_of(" \t,");
                 std::string_view sec = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
                 std::string sec_lo = to_lower_ascii(sec);
@@ -661,6 +663,7 @@ public:
             }
 
             if (kw_lo == "default") {
+                ++stats.directives_skipped;
                 char dbuf[64];
                 std::string_view darg = lower_short(rest, dbuf);
                 if (darg == "rel") default_rel = true;
@@ -669,6 +672,7 @@ public:
             }
 
             if (kw_lo == "global" || kw_lo == "export") {
+                ++stats.directives_skipped;
                 std::vector<std::string_view> syms;
                 split_nasm_csv(rest, syms);
                 for (std::string_view s : syms) {
@@ -693,6 +697,7 @@ public:
                 kw_lo == "static" || kw_lo == "absolute" || kw_lo == "struc" || kw_lo == "endstruc" ||
                 kw_lo == "istruc" || kw_lo == "iend" || kw_lo == "at" || kw_lo == "warning" ||
                 kw_lo == "pragma" || kw_lo == "map") {
+                ++stats.directives_skipped;
                 continue;
             }
 

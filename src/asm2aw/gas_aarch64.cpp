@@ -70,9 +70,10 @@ std::string_view lookup_arm_base_reg_canon(std::string_view raw) noexcept {
 }
 
 std::string_view strip_aarch64_comments(std::string_view line, bool& in_block_comment,
-                                        std::string& scratch) {
+                                        bool semi_is_comment, std::string& scratch) {
     auto trimmed = trim_ws(line);
-    if (!in_block_comment && !trimmed.empty() && trimmed.front() == '#') {
+    if (!in_block_comment && !trimmed.empty() &&
+        (trimmed.front() == '#' || trimmed.front() == ';')) {
         return {};
     }
 
@@ -84,6 +85,7 @@ std::string_view strip_aarch64_comments(std::string_view line, bool& in_block_co
         for (std::size_t i = 0; i < n; ++i) {
             char c = p[i];
             if (c == '"') { need_slow = true; break; }
+            if (semi_is_comment && c == ';') { cut = i; break; }
             if (c == '/' && i + 1 < n) {
                 if (p[i + 1] == '/') { cut = i; break; }
                 if (p[i + 1] == '*') { need_slow = true; break; }
@@ -121,6 +123,9 @@ std::string_view strip_aarch64_comments(std::string_view line, bool& in_block_co
             continue;
         }
         if (c == '/' && i + 1 < line.size() && line[i + 1] == '/') {
+            break;
+        }
+        if (semi_is_comment && c == ';') {
             break;
         }
         scratch.push_back(c);
@@ -267,7 +272,8 @@ public:
             ++stats.lines_read;
 
             if (!raw_line.empty() && raw_line.back() == '\r') raw_line.remove_suffix(1);
-            std::string_view cleaned = strip_aarch64_comments(raw_line, in_block_comment, comment_scratch);
+            std::string_view cleaned = strip_aarch64_comments(
+                raw_line, in_block_comment, mod.detected_os == TargetOs::MacOS, comment_scratch);
             if (cleaned.empty()) continue;
 
             split_stmts(cleaned, stmts);

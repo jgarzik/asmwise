@@ -440,20 +440,22 @@ Dialect detect_dialect(std::string_view src) noexcept {
                  count_sub("cbz\t") + count_sub("cbz ") + count_sub("cbnz\t") + count_sub("cbnz ") +
                  count_sub(", #") + count_sub("[sp, #");
     nasm_score += (count_sub("default rel") + count_sub("default abs") + count_sub("DEFAULT REL") +
-                   count_sub("bits 64") + count_sub("BITS 64") + count_sub("use64") +
+                   count_sub("bits 64") + count_sub("BITS 64") + count_sub("BITS\t64") +
+                   count_sub("BITS ") + count_sub("use64") +
                    count_sub("%macro") + count_sub("%define") + count_sub("%assign") +
-                   count_sub("%include") + count_sub("%ifdef") + count_sub("wrt ..") +
-                   count_sub("[rel ") + count_sub("section .text") + count_sub("SECTION .text") +
+                   count_sub("%include") + count_sub("%ifdef") + count_sub("%endif") +
+                   count_sub("wrt ..") + count_sub("[rel ") +
+                   count_sub("section .text") + count_sub("SECTION .text") + count_sub("SECTION ") +
                    count_sub("section .rodata") + count_sub("section .data") + count_sub("section .bss") +
                    count_sub("resb ") + count_sub("resq ")) * 3 +
                   count_sub("global ") + count_sub("GLOBAL ") + count_sub("times ");
-    masm_score += (count_sub(" PROC") + count_sub("\tPROC") + count_sub(" proc") +
-                   count_sub(" ENDP") + count_sub("\tENDP") + count_sub(" endp") +
+    masm_score += (count_sub(" PROC") + count_sub("\tPROC") +
+                   count_sub(" ENDP") + count_sub("\tENDP") +
                    count_sub(" SEGMENT") + count_sub("\tSEGMENT") + count_sub(" ENDS") +
                    count_sub(".CODE") + count_sub(".code") + count_sub(".ENDPROLOG") +
                    count_sub("EXTRN ") + count_sub("extrn ") + count_sub("TEXTEQU") +
                    count_sub("DUP (") + count_sub("dup (") + count_sub("DUP(") + count_sub("dup(") +
-                   count_sub("INCLUDELIB") + count_sub("PUBLIC ") + count_sub("public ")) * 3;
+                   count_sub("INCLUDELIB") + count_sub("PUBLIC ") + count_sub("\npublic ")) * 3;
     armasm_score += (count_sub("AREA ") + count_sub("AREA\t") + count_sub("LEAF_ENTRY") +
                      count_sub("NESTED_ENTRY") + count_sub("LEAF_END") + count_sub("NESTED_END") +
                      count_sub("PROLOG_END") + count_sub("EXPORT ") + count_sub("IMPORT ") +
