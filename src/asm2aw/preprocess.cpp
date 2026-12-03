@@ -5,6 +5,9 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace aw::asm2aw {
@@ -12,6 +15,7 @@ namespace aw::asm2aw {
 namespace {
 
 constexpr uint32_t kMaxExpansionDepth = 32;
+constexpr uint32_t kMaxIncludeDepth = 16;
 constexpr uint32_t kMaxOutputLines = 250000;
 constexpr uint32_t kMaxRepeatCount = 16384;
 constexpr std::size_t kMaxOutputBytes = 64u * 1024u * 1024u;
@@ -679,7 +683,7 @@ struct CondFrame {
 
 bool has_preprocess_triggers(std::string_view src, Dialect dialect,
                              const TranslateOptions& opts) noexcept {
-    if (!opts.defines.empty()) return true;
+    if (!opts.defines.empty() || !opts.undefines.empty()) return true;
     // Fast byte scan for dialect-specific preprocessor keywords/directives
     std::size_t pos = 0;
     while (pos < src.size()) {
@@ -693,6 +697,7 @@ bool has_preprocess_triggers(std::string_view src, Dialect dialect,
         if (c0 == '#') {
             auto after = trim_ws(t.substr(1));
             if (after.starts_with("define") || after.starts_with("undef") ||
+                after.starts_with("include") ||
                 after.starts_with("if") || after.starts_with("else") ||
                 after.starts_with("elif") || after.starts_with("endif")) {
                 return true;
@@ -704,7 +709,7 @@ bool has_preprocess_triggers(std::string_view src, Dialect dialect,
                 auto sp = t.find_first_of(" \t");
                 auto w = (sp == std::string_view::npos) ? t : t.substr(0, sp);
                 if (iequals(w, ".macro") || iequals(w, ".rept") || iequals(w, ".irp") ||
-                    iequals(w, ".equ") || iequals(w, ".set") ||
+                    iequals(w, ".equ") || iequals(w, ".set") || iequals(w, ".include") ||
                     iequals(w, ".if") || iequals(w, ".ifdef") || iequals(w, ".ifndef") ||
                     iequals(w, ".ifeq") || iequals(w, ".ifne") || iequals(w, ".ifb") ||
                     iequals(w, ".ifnb")) {
@@ -720,11 +725,12 @@ bool has_preprocess_triggers(std::string_view src, Dialect dialect,
                 return true;
             }
         } else if (dialect == Dialect::MasmX86_64) {
-            // Check for MACRO, REPT, REPEAT, IF, IFE, IFDEF, IFNDEF, EQU, TEXTEQU, ` = `
+            // Check for MACRO, REPT, REPEAT, IF, IFE, IFDEF, IFNDEF, EQU, TEXTEQU, INCLUDE, ` = `
             auto sp = t.find_first_of(" \t");
             auto w0 = (sp == std::string_view::npos) ? t : t.substr(0, sp);
             if (iequals(w0, "if") || iequals(w0, "ife") || iequals(w0, "ifdef") ||
-                iequals(w0, "ifndef") || iequals(w0, "rept") || iequals(w0, "repeat")) {
+                iequals(w0, "ifndef") || iequals(w0, "rept") || iequals(w0, "repeat") ||
+                iequals(w0, "include")) {
                 return true;
             }
             if (sp != std::string_view::npos) {
@@ -738,7 +744,8 @@ bool has_preprocess_triggers(std::string_view src, Dialect dialect,
         } else if (dialect == Dialect::ArmAsm64) {
             auto sp = t.find_first_of(" \t");
             auto w0 = (sp == std::string_view::npos) ? t : t.substr(0, sp);
-            if (iequals(w0, "macro") || iequals(w0, "while") || iequals(w0, "if") || w0 == "[") {
+            if (iequals(w0, "macro") || iequals(w0, "while") || iequals(w0, "if") || w0 == "[" ||
+                iequals(w0, "include") || iequals(w0, "get")) {
                 return true;
             }
             if (sp != std::string_view::npos) {
@@ -881,6 +888,25 @@ public:
                     consts_.erase(kk);
                     single_macros_[kk] = SingleLineMacro{{}, v, false, ci_};
                 }
+            }
+        }
+
+        // Apply CLI `-U NAME` undefines (can undefine built-in platform macros too)
+        for (const auto& u : opts.undefines) {
+            std::string kk = key(u);
+            consts_.erase(kk);
+            single_macros_.erase(kk);
+        }
+
+        include_dirs_ = opts.include_dirs;
+        if (!opts.source_name.empty() && opts.source_name != "-" && opts.source_name != "<stdin>") {
+            // If source_name ends with ` (+N files)`, extract the first file path
+            std::string_view sname = opts.source_name;
+            if (auto p = sname.find(" (+"); p != std::string_view::npos) sname = sname.substr(0, p);
+            std::error_code ec;
+            auto parent = std::filesystem::path(sname).parent_path();
+            if (!parent.empty() && std::filesystem::exists(parent, ec)) {
+                cur_dir_stack_.push_back(parent);
             }
         }
     }
@@ -1321,6 +1347,119 @@ private:
         process_lines(views, depth + 1);
     }
 
+    void process_include(std::string_view raw_arg, bool angle_bracket, uint32_t depth) {
+        if (include_depth_ >= kMaxIncludeDepth || truncated_) return;
+        std::string_view arg = trim_ws(raw_arg);
+        if (arg.empty()) return;
+
+        // Strip matching quotes or `<...>`
+        if (arg.size() >= 2 &&
+            ((arg.front() == '"' && arg.back() == '"') ||
+             (arg.front() == '\'' && arg.back() == '\'') ||
+             (arg.front() == '<' && arg.back() == '>'))) {
+            if (arg.front() == '<') angle_bracket = true;
+            arg = arg.substr(1, arg.size() - 2);
+        }
+        if (arg.empty()) return;
+
+        std::filesystem::path req(arg);
+        std::filesystem::path found;
+        std::error_code ec;
+
+        auto try_candidate = [&](const std::filesystem::path& cand) -> bool {
+            if (std::filesystem::is_regular_file(cand, ec)) {
+                found = cand;
+                return true;
+            }
+            return false;
+        };
+
+        if (req.is_absolute()) {
+            (void)try_candidate(req);
+        } else {
+            // Quoted includes search current file's directory first, then `-I` dirs.
+            // Angle-bracket `<...>` includes search `-I` dirs only (missing system headers cleanly skipped).
+            if (!angle_bracket && !cur_dir_stack_.empty()) {
+                (void)try_candidate(cur_dir_stack_.back() / req);
+            }
+            if (found.empty()) {
+                for (const auto& dir : include_dirs_) {
+                    if (try_candidate(std::filesystem::path(dir) / req)) break;
+                }
+            }
+            if (found.empty() && !angle_bracket) {
+                (void)try_candidate(req);
+            }
+        }
+        if (found.empty()) return;
+
+        std::ifstream ifs(found, std::ios::binary | std::ios::ate);
+        if (!ifs) return;
+        auto sz = ifs.tellg();
+        if (sz <= 0) return;
+        std::size_t usz = static_cast<std::size_t>(sz);
+        if (usz > kMaxOutputBytes || total_included_bytes_ + usz > kMaxOutputBytes) {
+            truncated_ = true;
+            return;
+        }
+        std::string buf(usz, '\0');
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(buf.data(), sz);
+        buf.resize(static_cast<std::size_t>(ifs.gcount()));
+        total_included_bytes_ += buf.size();
+
+        // Store in deque so previously pushed buffers never move or invalidate string_views!
+        included_bufs_.push_back(std::move(buf));
+        std::string_view inc_sv = included_bufs_.back();
+
+        std::vector<std::string_view> inc_lines;
+        inc_lines.reserve(inc_sv.size() / 24 + 8);
+        std::size_t p = 0;
+        while (p < inc_sv.size()) {
+            std::size_t nl = inc_sv.find('\n', p);
+            std::string_view l = (nl == std::string_view::npos) ? inc_sv.substr(p) : inc_sv.substr(p, nl - p);
+            p = (nl == std::string_view::npos) ? inc_sv.size() : nl + 1;
+            if (!l.empty() && l.back() == '\r') l.remove_suffix(1);
+            inc_lines.push_back(l);
+        }
+
+        cur_dir_stack_.push_back(found.parent_path());
+        ++include_depth_;
+        process_lines(inc_lines, depth);
+        --include_depth_;
+        cur_dir_stack_.pop_back();
+    }
+
+    bool handle_dialect_include(std::string_view t, uint32_t depth) {
+        if (t.empty()) return false;
+        auto sp = t.find_first_of(" \t");
+        if (sp == std::string_view::npos) return false;
+        std::string_view w0 = t.substr(0, sp);
+        std::string_view rest = trim_ws(t.substr(sp));
+        if ((dialect_ == Dialect::GasAttX86_64 || dialect_ == Dialect::GasIntelX86_64 ||
+             dialect_ == Dialect::GasAArch64) && iequals(w0, ".include")) {
+            std::string cleaned = strip_pp_comment(rest, dialect_, true);
+            process_include(cleaned, false, depth);
+            return true;
+        }
+        if (dialect_ == Dialect::NasmX86_64 && iequals(w0, "%include")) {
+            std::string cleaned = strip_pp_comment(rest, dialect_);
+            process_include(cleaned, false, depth);
+            return true;
+        }
+        if (dialect_ == Dialect::MasmX86_64 && iequals(w0, "include")) {
+            std::string cleaned = strip_pp_comment(rest, dialect_);
+            process_include(cleaned, false, depth);
+            return true;
+        }
+        if (dialect_ == Dialect::ArmAsm64 && (iequals(w0, "include") || iequals(w0, "get"))) {
+            std::string cleaned = strip_pp_comment(rest, dialect_);
+            process_include(cleaned, false, depth);
+            return true;
+        }
+        return false;
+    }
+
     void process_lines(const std::vector<std::string_view>& lines, uint32_t depth) {
         if (depth >= kMaxExpansionDepth || truncated_) return;
 
@@ -1376,6 +1515,10 @@ private:
                 }
                 if (!is_active()) continue;
 
+                if (dir == "include") {
+                    process_include(arg, false, depth);
+                    continue;
+                }
                 if (dir == "define") {
                     parse_single_define(arg);
                     continue;
@@ -1394,6 +1537,9 @@ private:
             // Dialect-specific conditional directives (must be tracked even when !is_active())
             if (handle_dialect_cond(t)) continue;
             if (!is_active()) continue;
+
+            // Dialect-specific include directives (`.include`, `%include`, `INCLUDE`, `GET`)
+            if (handle_dialect_include(t, depth)) continue;
 
             // Dialect-specific multi-line macro & repeat blocks
             if (handle_dialect_block(lines, li, depth)) continue;
@@ -2061,10 +2207,15 @@ private:
     StringMap<SingleLineMacro> single_macros_;
     StringMap<MacroDef> macros_;
     std::vector<CondFrame> cond_stack_;
+    std::vector<std::string> include_dirs_;
+    std::vector<std::filesystem::path> cur_dir_stack_;
+    std::deque<std::string> included_bufs_;
     std::string out_;
     uint64_t unique_counter_ = 0;
     uint64_t macros_expanded_ = 0;
     uint64_t steps_ = 0;
+    std::size_t total_included_bytes_ = 0;
+    uint32_t include_depth_ = 0;
     uint32_t out_lines_ = 0;
     bool truncated_ = false;
 };

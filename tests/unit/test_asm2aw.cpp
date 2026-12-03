@@ -12,6 +12,9 @@
 #include "sema/resolver.hpp"
 #include "tests/test_harness.hpp"
 
+#include <filesystem>
+#include <fstream>
+
 using namespace aw;
 
 namespace {
@@ -984,4 +987,76 @@ END
     AW_CHECK_EQ(tr_ms.stats.insts_translated, 4u);
     AW_CHECK_EQ(tr_ms.stats.insts_skipped, 1u);  // rep bsf
     AW_CHECK(tr_ms.aw_source.find("[rbp + 8]") != std::string::npos);
+}
+
+AW_TEST(asm2aw, preprocess_includes_and_undefines) {
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::temp_directory_path() / "asmwise_inc_unit_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "inc", ec);
+
+    {
+        std::ofstream f(tmp / "inc" / "defs.inc");
+        f << "%define INC_VAL 33\n%macro BUMP 1\n  add %1, INC_VAL\n%endmacro\n";
+    }
+    {
+        std::ofstream f(tmp / "inc" / "gas_hdr.h");
+        f << "#define GAS_CONST 19\n";
+    }
+    {
+        // Self-including cycle must terminate cleanly at kMaxIncludeDepth
+        std::ofstream f(tmp / "inc" / "cycle.inc");
+        f << "%include \"cycle.inc\"\n";
+    }
+
+    // 1. NASM `%include` via `-I`
+    asm2aw::TranslateOptions nopts;
+    nopts.dialect = asm2aw::Dialect::NasmX86_64;
+    nopts.include_dirs.push_back((tmp / "inc").string());
+    const char* nasm_src = R"(
+bits 64
+%include "defs.inc"
+section .text
+global inc_fn
+inc_fn:
+    mov rax, rdi
+    BUMP rax
+    ret
+)";
+    auto tr_n = asm2aw::translate(nasm_src, nopts);
+    AW_REQUIRE(tr_n.ok);
+    AW_CHECK_EQ(tr_n.stats.insts_skipped, 0u);
+    AW_CHECK(tr_n.aw_source.find("add rax, 33") != std::string::npos);
+
+    // 2. GAS `#include` + missing `<sys/nonexistent.h>` clean skip + `-U__ELF__`
+    asm2aw::TranslateOptions gopts;
+    gopts.dialect = asm2aw::Dialect::GasAttX86_64;
+    gopts.include_dirs.push_back((tmp / "inc").string());
+    gopts.undefines.push_back("__ELF__");
+    const char* gas_src = R"(
+#include <sys/nonexistent_header_xyz.h>
+#include "gas_hdr.h"
+    .text
+    .globl inc_gas
+inc_gas:
+#ifdef __ELF__
+    subq $99, %rax
+#else
+    addq $GAS_CONST, %rax
+#endif
+    retq
+)";
+    auto tr_g = asm2aw::translate(gas_src, gopts);
+    AW_REQUIRE(tr_g.ok);
+    AW_CHECK_EQ(tr_g.stats.insts_skipped, 0u);
+    AW_CHECK(tr_g.aw_source.find("add rax, 19") != std::string::npos);
+    AW_CHECK(tr_g.aw_source.find("sub rax, 99") == std::string::npos);
+
+    // 3. Cyclic include terminates cleanly without hanging or crashing
+    auto pp_cyc = asm2aw::preprocess_source("%include \"cycle.inc\"\nnop\n",
+                                            asm2aw::Dialect::NasmX86_64, nopts);
+    AW_CHECK(pp_cyc.text.find("nop") != std::string_view::npos);
+
+    fs::remove_all(tmp, ec);
 }
