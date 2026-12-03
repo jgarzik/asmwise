@@ -613,3 +613,75 @@ nasm_demo:
     }
     AW_CHECK(found_consts);
 }
+
+AW_TEST(asm2aw, masm_x86_64_roundtrip) {
+    const char* masm = R"(
+PUBLIC win_sum
+EXTRN win_sink:PROC
+
+SCALE EQU 8
+
+_RDATA SEGMENT READONLY 'CONST'
+ALIGN 16
+iv_tbl:
+    dd 6A09E667H, 4 dup (4)
+_RDATA ENDS
+
+.DATA?
+scratch BYTE 32 DUP (?)
+
+_TEXT SEGMENT ALIGN(16) 'CODE'
+win_sum PROC FRAME
+    push rbp
+    .PUSHREG rbp
+    mov rbp, rsp
+    .SETFRAME rbp, 0
+    .ENDPROLOG
+    xor eax, eax
+    test rcx, rcx
+    jz SHORT @F
+@@:
+    add rax, SCALE
+    mov r8d, DWORD PTR [iv_tbl]
+    add eax, r8d
+    lea r9, scratch
+    lock add DWORD PTR [r9], eax
+    dec rcx
+    jnz @B
+@@:
+    call win_sink
+    pop rbp
+    ret
+win_sum ENDP
+_TEXT ENDS
+END
+)";
+    AW_CHECK_EQ(asm2aw::detect_dialect(masm), asm2aw::Dialect::MasmX86_64);
+    auto tr = asm2aw::translate(masm);
+    AW_REQUIRE(tr.ok);
+    AW_CHECK_EQ(tr.stats.functions_emitted, 1u);
+    AW_CHECK_EQ(tr.stats.insts_skipped, 0u);
+    AW_CHECK(tr.aw_source.find("abi(win64)") != std::string::npos);
+    AW_CHECK(tr.aw_source.find("lock_add32") != std::string::npos);
+
+    std::string err;
+    obj::ObjectFile obj;
+    bool ok = assemble_aw_source_ex<arch::X86_64>(tr.aw_source, gen::ArchKind::X86_64, "windows",
+                                                  gen::AbiKind::win64, obj::ObjectFormat::COFF64,
+                                                  err, &obj);
+    if (!ok) std::fprintf(stderr, "MASM asm error:\n%s\n%s\n", err.c_str(), tr.aw_source.c_str());
+    AW_REQUIRE(ok);
+
+    bool found_iv = false;
+    for (const auto& ds : obj.data_symbols) {
+        if (ds.name == "iv_tbl" && ds.section == ".rodata") {
+            found_iv = true;
+            AW_REQUIRE(ds.bytes.size() == 20u);
+            AW_CHECK_EQ(ds.bytes[0], 0x67u);
+            AW_CHECK_EQ(ds.bytes[3], 0x6Au);
+            AW_CHECK_EQ(ds.bytes[4], 4u);
+            AW_CHECK_EQ(ds.bytes[16], 4u);
+        }
+    }
+    AW_CHECK(found_iv);
+}

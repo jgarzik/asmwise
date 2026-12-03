@@ -417,6 +417,7 @@ Dialect detect_dialect(std::string_view src) noexcept {
     int intel_score = 0;
     int arm_score = 0;
     int nasm_score = 0;
+    int masm_score = 0;
 
     auto count_sub = [&](std::string_view needle) {
         int c = 0;
@@ -445,7 +446,17 @@ Dialect detect_dialect(std::string_view src) noexcept {
                    count_sub("section .rodata") + count_sub("section .data") + count_sub("section .bss") +
                    count_sub("resb ") + count_sub("resq ")) * 3 +
                   count_sub("global ") + count_sub("GLOBAL ") + count_sub("times ");
+    masm_score += (count_sub(" PROC") + count_sub("\tPROC") + count_sub(" proc") +
+                   count_sub(" ENDP") + count_sub("\tENDP") + count_sub(" endp") +
+                   count_sub(" SEGMENT") + count_sub("\tSEGMENT") + count_sub(" ENDS") +
+                   count_sub(".CODE") + count_sub(".code") + count_sub(".ENDPROLOG") +
+                   count_sub("EXTRN ") + count_sub("extrn ") + count_sub("TEXTEQU") +
+                   count_sub("DUP (") + count_sub("dup (") + count_sub("DUP(") + count_sub("dup(") +
+                   count_sub("INCLUDELIB") + count_sub("PUBLIC ") + count_sub("public ")) * 3;
 
+    if (masm_score >= 3 && masm_score >= nasm_score && masm_score > att_score && masm_score > arm_score) {
+        return Dialect::MasmX86_64;
+    }
     if (nasm_score >= 3 && nasm_score > att_score && nasm_score > arm_score) return Dialect::NasmX86_64;
     if (arm_score > att_score && arm_score > intel_score) return Dialect::GasAArch64;
     if (intel_score > att_score) return Dialect::GasIntelX86_64;
@@ -880,6 +891,9 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
                 break;
             case Dialect::NasmX86_64:
                 parser = make_nasm_x86_64_parser();
+                break;
+            case Dialect::MasmX86_64:
+                parser = make_masm_x86_64_parser();
                 break;
             default:
                 res.ok = false;
