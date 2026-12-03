@@ -17,6 +17,7 @@ namespace aw::asm2aw {
 // Pluggable dialect parser factories
 [[nodiscard]] std::unique_ptr<DialectParser> make_gas_x86_64_parser(bool intel_default);
 [[nodiscard]] std::unique_ptr<DialectParser> make_gas_aarch64_parser();
+[[nodiscard]] std::unique_ptr<DialectParser> make_nasm_x86_64_parser();
 
 // Shared identifier / helper utilities used by dialect parsers and emitter
 [[nodiscard]] std::string sanitize_ident(std::string_view raw);

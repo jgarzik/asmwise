@@ -416,6 +416,7 @@ Dialect detect_dialect(std::string_view src) noexcept {
     int att_score = 0;
     int intel_score = 0;
     int arm_score = 0;
+    int nasm_score = 0;
 
     auto count_sub = [&](std::string_view needle) {
         int c = 0;
@@ -436,7 +437,16 @@ Dialect detect_dialect(std::string_view src) noexcept {
                  count_sub("ldp\t") + count_sub("ldp ") + count_sub("adrp\t") + count_sub("adrp ") +
                  count_sub("cbz\t") + count_sub("cbz ") + count_sub("cbnz\t") + count_sub("cbnz ") +
                  count_sub(", #") + count_sub("[sp, #");
+    nasm_score += (count_sub("default rel") + count_sub("default abs") + count_sub("DEFAULT REL") +
+                   count_sub("bits 64") + count_sub("BITS 64") + count_sub("use64") +
+                   count_sub("%macro") + count_sub("%define") + count_sub("%assign") +
+                   count_sub("%include") + count_sub("%ifdef") + count_sub("wrt ..") +
+                   count_sub("[rel ") + count_sub("section .text") + count_sub("SECTION .text") +
+                   count_sub("section .rodata") + count_sub("section .data") + count_sub("section .bss") +
+                   count_sub("resb ") + count_sub("resq ")) * 3 +
+                  count_sub("global ") + count_sub("GLOBAL ") + count_sub("times ");
 
+    if (nasm_score >= 3 && nasm_score > att_score && nasm_score > arm_score) return Dialect::NasmX86_64;
     if (arm_score > att_score && arm_score > intel_score) return Dialect::GasAArch64;
     if (intel_score > att_score) return Dialect::GasIntelX86_64;
     return Dialect::GasAttX86_64;
@@ -867,6 +877,9 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
                 break;
             case Dialect::GasAArch64:
                 parser = make_gas_aarch64_parser();
+                break;
+            case Dialect::NasmX86_64:
+                parser = make_nasm_x86_64_parser();
                 break;
             default:
                 res.ok = false;

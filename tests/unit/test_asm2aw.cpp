@@ -542,3 +542,74 @@ win_add:
     if (!ok) std::fprintf(stderr, "Win GAS error:\n%s\n%s\n", err.c_str(), tr_win.aw_source.c_str());
     AW_REQUIRE(ok);
 }
+
+AW_TEST(asm2aw, nasm_x86_64_roundtrip) {
+    const char* nasm = R"(
+bits 64
+default rel
+
+%define STEP 8
+%macro INC_UNTIL_ZERO 1
+%%loop:
+    add %1, STEP
+    dec rcx
+    jnz %%loop
+%endmacro
+
+section .rodata
+msg db "NASM", 0
+consts dq 0FFh, $10, 1010b
+
+section .bss
+scratch resb 64
+zeros times 4 dq 0
+
+section .text
+global nasm_demo
+extern ext_sink
+
+nasm_demo:
+    push rbp
+    mov rbp, rsp
+    xor eax, eax
+    mov rcx, rdi
+    test rcx, rcx
+    jz short .done
+    INC_UNTIL_ZERO rax
+.done:
+    lea rdx, [rel msg]
+    mov r8, qword [consts + 8]
+    lock add dword [scratch], r8d
+    call ext_sink wrt ..plt
+    pop rbp
+    ret
+)";
+    AW_CHECK_EQ(asm2aw::detect_dialect(nasm), asm2aw::Dialect::NasmX86_64);
+    auto tr = asm2aw::translate(nasm);
+    AW_REQUIRE(tr.ok);
+    AW_CHECK_EQ(tr.stats.functions_emitted, 1u);
+    AW_CHECK_EQ(tr.stats.insts_skipped, 0u);
+    AW_CHECK(tr.aw_source.find("lock_add32") != std::string::npos);
+    AW_CHECK(tr.aw_source.find("section(\".rodata\")") != std::string::npos);
+    AW_CHECK(tr.aw_source.find("section(\".bss\") = { ..zero }") != std::string::npos);
+
+    std::string err;
+    obj::ObjectFile obj;
+    bool ok = assemble_aw_source_ex<arch::X86_64>(tr.aw_source, gen::ArchKind::X86_64, "linux",
+                                                  gen::AbiKind::sysv64, obj::ObjectFormat::ELF64,
+                                                  err, &obj);
+    if (!ok) std::fprintf(stderr, "NASM asm error:\n%s\n%s\n", err.c_str(), tr.aw_source.c_str());
+    AW_REQUIRE(ok);
+
+    bool found_consts = false;
+    for (const auto& ds : obj.data_symbols) {
+        if (ds.name == "consts" && ds.section == ".rodata") {
+            found_consts = true;
+            AW_REQUIRE(ds.bytes.size() == 24u);
+            AW_CHECK_EQ(ds.bytes[0], 0xFFu);
+            AW_CHECK_EQ(ds.bytes[8], 0x10u);
+            AW_CHECK_EQ(ds.bytes[16], 10u);
+        }
+    }
+    AW_CHECK(found_consts);
+}
