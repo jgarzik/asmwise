@@ -1,0 +1,21 @@
+{
+  "name": "asmwise",
+  "short_name": "asmwise",
+  "description": "A strongly typed, statically verified, zero-overhead native assembler for x86-64 and aarch64.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090b0e",
+  "theme_color": "#090b0e",
+  "icons": [
+    {
+      "src": "/logo-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -25,3 +25,13 @@ __pycache__/
 *.gcno
 *.profraw
 *.profdata
+
+# Website (site/) build, dependencies & local secrets
+site/node_modules/
+site/dist/
+site/.wrangler/
+site/.env
+site/.env.*
+!site/.env.example
+site/.dev.vars
+
