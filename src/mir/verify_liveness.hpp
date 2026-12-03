@@ -6,7 +6,6 @@
 #include "mir/mir.hpp"
 
 #include <format>
-#include <unordered_map>
 
 namespace aw::mir {
 
@@ -24,12 +23,13 @@ public:
     }
 
 private:
+    // Trivially copyable liveness state — zero std::string / std::format in dataflow hot path!
     struct LiveState {
         bool valid = false;
         arch::UnitMask initialized{};
         arch::UnitMask clobbered{};  // recently clobbered (invalidated until rewritten)
         SourceSpan last_clobber_span{};
-        std::string last_clobber_desc;
+        const CallMeta* last_clobber_call = nullptr;
 
         bool operator==(const LiveState& o) const noexcept {
             return valid == o.valid && initialized == o.initialized && clobbered == o.clobbered;
@@ -37,19 +37,21 @@ private:
     };
 
     void verify_func(const MirFunc<Arch>& fn, DiagEngine& diag) {
+        ensure_effects_cache(fn);
+
         LiveState entry;
         entry.valid = true;
         entry.initialized = fn.entry_live_units;
         LiveState bottom;
 
-        auto transfer_inst = [&](const MirInst<Arch>& inst, LiveState& st, bool emit_diags) {
+        auto transfer_inst = [&](std::size_t bi, std::size_t ii, const MirInst<Arch>& inst,
+                                 LiveState& st, bool emit_diags) {
+            const auto& eff = fn.effect(bi, ii);
             if (inst.is_raw_asm || (inst.unchecked_mask & CHK_LIVENESS) != 0) {
-                auto eff = inst_effects(inst);
                 st.initialized |= eff.writes;
                 st.clobbered = st.clobbered.difference(eff.writes);
                 return;
             }
-            auto eff = inst_effects(inst);
 
             // Check reads BEFORE writes!
             if (emit_diags && eff.reads.any()) {
@@ -66,11 +68,12 @@ private:
                         d.labels.push_back(DiagLabel{inst.span, "value no longer valid here", true});
                     }
                     if (st.last_clobber_span.is_valid()) {
-                        d.labels.push_back(DiagLabel{
-                            st.last_clobber_span,
-                            st.last_clobber_desc.empty() ? "clobbered here" : st.last_clobber_desc,
-                            false,
-                        });
+                        std::string clob_msg =
+                            st.last_clobber_call != nullptr
+                                ? std::format("call '{}' may clobber caller-saved registers",
+                                              st.last_clobber_call->callee)
+                                : "clobbered here";
+                        d.labels.push_back(DiagLabel{st.last_clobber_span, std::move(clob_msg), false});
                     }
                     diag.emit(std::move(d));
                 } else {
@@ -88,14 +91,11 @@ private:
                 st.clobbered |= (eff.clobbers & st.initialized);
                 st.initialized = st.initialized.difference(eff.clobbers);
                 st.last_clobber_span = inst.span;
-                st.last_clobber_desc = inst.call_meta.has_value()
-                                           ? std::format("call '{}' may clobber caller-saved registers",
-                                                         inst.call_meta->callee)
-                                           : "clobbered here";
+                st.last_clobber_call = inst.call_meta;
             }
 
             // A call establishes its callee ABI return register(s) (int + fp) as initialized!
-            if (inst.call_meta.has_value()) {
+            if (inst.call_meta != nullptr) {
                 const auto& abi = gen::abi_desc(inst.call_meta->callee_abi);
                 for (uint8_t i = 0; i < abi.int_ret_count; ++i) {
                     auto rr = static_cast<typename Arch::Reg>(abi.int_rets[i]);
@@ -119,29 +119,34 @@ private:
 
         auto transfer_block = [&](BlockId bid, const LiveState& in_st) -> LiveState {
             LiveState st = in_st;
-            for (const auto& inst : fn.blocks[bid.raw].insts) transfer_inst(inst, st, false);
+            const auto& insts = fn.blocks[bid.raw].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                transfer_inst(bid.raw, ii, insts[ii], st, false);
+            }
             return st;
         };
 
-        auto join = [](const LiveState& a, const LiveState& b) -> LiveState {
+        auto join = [](const LiveState& a, const LiveState& b) noexcept -> LiveState {
             if (!a.valid) return b;
             if (!b.valid) return a;
             LiveState r;
             r.valid = true;
-            // Must-be-initialized on ALL incoming paths; may-be-clobbered on ANY incoming path.
             r.initialized = a.initialized & b.initialized;
             r.clobbered = a.clobbered | b.clobbered;
             r.last_clobber_span = a.clobbered.any() ? a.last_clobber_span : b.last_clobber_span;
-            r.last_clobber_desc = a.clobbered.any() ? a.last_clobber_desc : b.last_clobber_desc;
+            r.last_clobber_call = a.clobbered.any() ? a.last_clobber_call : b.last_clobber_call;
             return r;
         };
 
         auto df = solve_forward<Arch>(fn, entry, bottom, transfer_block, join);
-        auto reach = compute_reachable(fn);
+        const auto& reach = get_reachable(fn);
         for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
             if (!reach[bi]) continue;
             LiveState st = df.in[bi];
-            for (const auto& inst : fn.blocks[bi].insts) transfer_inst(inst, st, true);
+            const auto& insts = fn.blocks[bi].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                transfer_inst(bi, ii, insts[ii], st, true);
+            }
         }
     }
 };

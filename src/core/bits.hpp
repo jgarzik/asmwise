@@ -160,20 +160,27 @@ public:
     void emit_u8(uint8_t v) { buf_.push_back(v); }
 
     void emit_u16_le(uint16_t v) {
-        buf_.push_back(static_cast<uint8_t>(v & 0xFF));
-        buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        std::size_t n = buf_.size();
+        buf_.resize(n + 2);
+        buf_[n] = static_cast<uint8_t>(v & 0xFFu);
+        buf_[n + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
     }
 
     void emit_u32_le(uint32_t v) {
-        buf_.push_back(static_cast<uint8_t>(v & 0xFF));
-        buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
-        buf_.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
-        buf_.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        std::size_t n = buf_.size();
+        buf_.resize(n + 4);
+        buf_[n] = static_cast<uint8_t>(v & 0xFFu);
+        buf_[n + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        buf_[n + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        buf_[n + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
     }
 
     void emit_u64_le(uint64_t v) {
-        emit_u32_le(static_cast<uint32_t>(v & 0xFFFFFFFFULL));
-        emit_u32_le(static_cast<uint32_t>(v >> 32));
+        std::size_t n = buf_.size();
+        buf_.resize(n + 8);
+        for (std::size_t i = 0; i < 8; ++i) {
+            buf_[n + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        }
     }
 
     void emit_bytes(std::span<const uint8_t> data) {
@@ -181,7 +188,8 @@ public:
     }
 
     void emit_str(std::string_view sv) {
-        for (char c : sv) buf_.push_back(static_cast<uint8_t>(c));
+        const auto* p = reinterpret_cast<const uint8_t*>(sv.data());
+        buf_.insert(buf_.end(), p, p + sv.size());
     }
 
     void emit_cstr(std::string_view sv) {
@@ -249,6 +257,98 @@ public:
 
 private:
     std::vector<uint8_t> buf_;
+};
+
+// Zero-allocation fixed-capacity byte buffer (e.g., 16 bytes for x86-64 instructions).
+template <std::size_t Cap>
+class SmallBytes {
+    static_assert(Cap <= 255, "SmallBytes capacity must fit in uint8_t");
+public:
+    static constexpr std::size_t kCapacity = Cap;
+    constexpr void emit_u8(uint8_t v) noexcept {
+        assert(std::size_t{len_} < Cap);
+        data_[len_++] = v;
+    }
+
+    constexpr void emit_u16_le(uint16_t v) noexcept {
+        assert(std::size_t{len_} + 2u <= Cap);
+        data_[len_++] = static_cast<uint8_t>(v & 0xFFu);
+        data_[len_++] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    }
+
+    constexpr void emit_u32_le(uint32_t v) noexcept {
+        assert(std::size_t{len_} + 4u <= Cap);
+        data_[len_++] = static_cast<uint8_t>(v & 0xFFu);
+        data_[len_++] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        data_[len_++] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        data_[len_++] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    }
+
+    constexpr void emit_u64_le(uint64_t v) noexcept {
+        assert(std::size_t{len_} + 8u <= Cap);
+        for (std::size_t i = 0; i < 8; ++i) {
+            data_[len_++] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        }
+    }
+
+    constexpr void emit_bytes(std::span<const uint8_t> s) noexcept {
+        assert(std::size_t{len_} + s.size() <= Cap);
+        for (uint8_t b : s) data_[len_++] = b;
+    }
+
+    [[nodiscard]] constexpr const uint8_t* data() const noexcept { return data_.data(); }
+    [[nodiscard]] constexpr uint8_t* data() noexcept { return data_.data(); }
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return len_; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return len_ == 0; }
+    [[nodiscard]] constexpr const uint8_t* begin() const noexcept { return data_.data(); }
+    [[nodiscard]] constexpr const uint8_t* end() const noexcept { return data_.data() + len_; }
+    [[nodiscard]] constexpr uint8_t operator[](std::size_t i) const noexcept {
+        assert(i < len_);
+        return data_[i];
+    }
+    [[nodiscard]] constexpr std::span<const uint8_t> bytes() const noexcept { return {data_.data(), len_}; }
+    constexpr operator std::span<const uint8_t>() const noexcept { return {data_.data(), len_}; }
+
+private:
+    std::array<uint8_t, Cap> data_{};
+    uint8_t len_ = 0;
+};
+
+// Zero-allocation fixed-capacity small array (e.g., per-instruction relocations).
+template <typename T, std::size_t Cap>
+class SmallArray {
+    static_assert(Cap <= 255, "SmallArray capacity must fit in uint8_t");
+public:
+    static constexpr std::size_t kCapacity = Cap;
+
+    constexpr void push_back(const T& v) noexcept(std::is_nothrow_copy_assignable_v<T>) {
+        assert(std::size_t{len_} < Cap);
+        data_[len_++] = v;
+    }
+    constexpr void push_back(T&& v) noexcept(std::is_nothrow_move_assignable_v<T>) {
+        assert(std::size_t{len_} < Cap);
+        data_[len_++] = std::move(v);
+    }
+    constexpr void clear() noexcept { len_ = 0; }
+
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return len_; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return len_ == 0; }
+    [[nodiscard]] constexpr T* begin() noexcept { return data_.data(); }
+    [[nodiscard]] constexpr T* end() noexcept { return data_.data() + len_; }
+    [[nodiscard]] constexpr const T* begin() const noexcept { return data_.data(); }
+    [[nodiscard]] constexpr const T* end() const noexcept { return data_.data() + len_; }
+    [[nodiscard]] constexpr T& operator[](std::size_t i) noexcept {
+        assert(i < len_);
+        return data_[i];
+    }
+    [[nodiscard]] constexpr const T& operator[](std::size_t i) const noexcept {
+        assert(i < len_);
+        return data_[i];
+    }
+
+private:
+    std::array<T, Cap> data_{};
+    uint8_t len_ = 0;
 };
 
 }  // namespace aw

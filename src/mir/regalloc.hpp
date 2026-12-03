@@ -14,8 +14,6 @@ namespace aw::mir {
 
 // Jasmin-inspired no-implicit-spilling symbolic register allocator (`reg x = auto(...)`).
 // Fails with E0303 rather than silently introducing stack traffic if registers are exhausted.
-// Uses backward CFG liveness for physical registers and extends intervals across loop back-edges
-// so an allocated register never clobbers a physical register live across the vreg's lifetime.
 template <arch::TargetArch Arch>
 class NoSpillRegAllocPass {
 public:
@@ -24,7 +22,7 @@ public:
     void run(MirModule<Arch>& mod, DiagEngine& diag) {
         for (auto& fn : mod.functions) {
             if (fn.is_extern || fn.vregs.empty()) continue;
-            allocate_func(fn, diag);
+            allocate_func(fn, mod.strings.get(), diag);
         }
     }
 
@@ -39,12 +37,14 @@ private:
         }
     };
 
-    void allocate_func(MirFunc<Arch>& fn, DiagEngine& diag) {
+    void allocate_func(MirFunc<Arch>& fn, StringInterner* interner, DiagEngine& diag) {
         const auto& abi = gen::abi_desc(fn.abi);
         const std::size_t nv = fn.vregs.size();
-        const std::size_t nb = fn.blocks.size();
 
-        CfgBuildPass<Arch>::build_func_cfg(fn);
+        if (!fn.cfg_valid) {
+            CfgBuildPass<Arch>::build_func_cfg(fn, interner);
+        }
+        const std::size_t nb = fn.blocks.size();
 
         // Compute return-register live-out mask for `ret` blocks
         arch::UnitMask ret_mask;
@@ -60,15 +60,14 @@ private:
         std::vector<uint32_t> blk_end(nb, 0);
         std::vector<Interval> vreg_iv(nv);
         std::vector<uint32_t> call_positions;
-        std::vector<arch::InstEffects> all_eff;
+        ensure_effects_cache(fn);
+        const auto& all_eff = fn.cached_effects;
 
         uint32_t pos = 0;
         for (std::size_t bi = 0; bi < nb; ++bi) {
             blk_start[bi] = pos;
             for (const auto& inst : fn.blocks[bi].insts) {
-                auto eff = inst_effects(inst);
-                all_eff.push_back(eff);
-                if (eff.flow == gen::FlowKind::Call) call_positions.push_back(pos);
+                if (all_eff[pos].flow == gen::FlowKind::Call) call_positions.push_back(pos);
 
                 for (const auto& op : inst.ops) {
                     if (auto* vr = std::get_if<VRegOp>(&op)) {
@@ -97,8 +96,6 @@ private:
                     uint32_t loop_start = blk_start[succ.raw];
                     for (auto& iv : vreg_iv) {
                         if (!iv.valid()) continue;
-                        // If a vreg is defined before the loop and used inside (or across) it,
-                        // it must remain live until the end of the loop body.
                         if (iv.start < loop_start && iv.end >= loop_start && iv.end < loop_end) {
                             iv.end = loop_end;
                         }
@@ -145,9 +142,6 @@ private:
             }
         }
 
-        // Compute per-instruction physical-register interference mask:
-        // a physical register interferes at position `p` if it is read/written/clobbered at `p`
-        // OR live-across `p` (live_before or live_after).
         std::vector<arch::UnitMask> phys_interf(total_insts);
         for (std::size_t bi = 0; bi < nb; ++bi) {
             arch::UnitMask live = live_out[bi];
@@ -159,18 +153,18 @@ private:
             }
         }
 
-        for (auto& iv : vreg_iv) {
-            if (!iv.valid()) continue;
-            for (uint32_t cp : call_positions) {
-                if (iv.start < cp && cp < iv.end) {
+        // O(V log Calls) binary search on sorted call_positions!
+        if (!call_positions.empty()) {
+            for (auto& iv : vreg_iv) {
+                if (!iv.valid()) continue;
+                auto it = std::upper_bound(call_positions.begin(), call_positions.end(), iv.start);
+                if (it != call_positions.end() && *it < iv.end) {
                     iv.crosses_call = true;
-                    break;
                 }
             }
         }
 
-        // Build candidate GPR pool per ABI (64-bit GPRs only, excluding reserved/SP/FP/LR)
-        auto is_reserved = [&](typename Arch::Reg r) {
+        auto is_reserved = [&](typename Arch::Reg r) noexcept {
             if (r == Arch::kStackPtr || r == Arch::kFramePtr) return true;
             if constexpr (std::is_same_v<Arch, arch::AArch64>) {
                 if (r == gen::aarch64::Reg::X30 || r == gen::aarch64::Reg::XZR) return true;
@@ -183,6 +177,9 @@ private:
 
         std::vector<typename Arch::Reg> caller_pool;
         std::vector<typename Arch::Reg> callee_pool;
+        arch::UnitMask callee_pool_mask{};
+        caller_pool.reserve(abi.caller_saved_count);
+        callee_pool.reserve(abi.callee_saved_count);
         for (uint8_t i = 0; i < abi.caller_saved_count; ++i) {
             auto r = static_cast<typename Arch::Reg>(abi.caller_saved[i]);
             const auto& info = Arch::reg_info(r);
@@ -197,37 +194,36 @@ private:
             if (info.bits == 64 && !is_reserved(r) &&
                 info.bank == decltype(info.bank)::Gpr) {
                 callee_pool.push_back(r);
+                callee_pool_mask |= Arch::reg_unit_mask(r);
             }
         }
 
-        // Order vregs by start position (linear scan without spilling)
         std::vector<uint32_t> order(nv);
         for (uint32_t i = 0; i < nv; ++i) order[i] = i;
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
             return vreg_iv[a].start < vreg_iv[b].start;
         });
 
+        std::vector<typename Arch::Reg> candidates;
+        candidates.reserve(caller_pool.size() + callee_pool.size());
+
         for (uint32_t vid : order) {
             auto& desc = fn.vregs[vid];
             const auto& iv = vreg_iv[vid];
 
-            std::vector<typename Arch::Reg> candidates;
+            candidates.clear();
             if (desc.reg_class == fe::AutoRegClass::CalleeSaved) {
-                candidates = callee_pool;
+                candidates.insert(candidates.end(), callee_pool.begin(), callee_pool.end());
             } else if (desc.reg_class == fe::AutoRegClass::CallerSaved) {
-                candidates = caller_pool;
+                candidates.insert(candidates.end(), caller_pool.begin(), caller_pool.end());
+            } else if (iv.crosses_call) {
+                candidates.insert(candidates.end(), callee_pool.begin(), callee_pool.end());
+                candidates.insert(candidates.end(), caller_pool.begin(), caller_pool.end());
             } else {
-                // Prefer caller-saved if not crossing a call; callee-saved if crossing a call
-                if (iv.crosses_call) {
-                    candidates.insert(candidates.end(), callee_pool.begin(), callee_pool.end());
-                    candidates.insert(candidates.end(), caller_pool.begin(), caller_pool.end());
-                } else {
-                    candidates.insert(candidates.end(), caller_pool.begin(), caller_pool.end());
-                    candidates.insert(candidates.end(), callee_pool.begin(), callee_pool.end());
-                }
+                candidates.insert(candidates.end(), caller_pool.begin(), caller_pool.end());
+                candidates.insert(candidates.end(), callee_pool.begin(), callee_pool.end());
             }
 
-            // Union all physical-register interferences across [iv.start, iv.end]
             arch::UnitMask iv_phys_conflict;
             if (iv.valid()) {
                 for (uint32_t p = iv.start; p <= iv.end && p < total_insts; ++p) {
@@ -239,14 +235,12 @@ private:
             for (auto cand : candidates) {
                 arch::UnitMask cm = Arch::reg_unit_mask(cand);
                 if (desc.excluded_units.intersects(cm)) continue;
-                if (iv.crosses_call) {
-                    bool is_cs = std::find(callee_pool.begin(), callee_pool.end(), cand) !=
-                                 callee_pool.end();
-                    if (!is_cs && desc.reg_class != fe::AutoRegClass::CallerSaved) continue;
+                if (iv.crosses_call && desc.reg_class != fe::AutoRegClass::CallerSaved &&
+                    !callee_pool_mask.intersects(cm)) {
+                    continue;
                 }
                 if (iv_phys_conflict.intersects(cm)) continue;
 
-                // Check interference against already-assigned vregs
                 bool conflict = false;
                 for (uint32_t other = 0; other < nv; ++other) {
                     if (other == vid || fn.vregs[other].assigned_phys == 0xFFFF) continue;
@@ -296,6 +290,8 @@ private:
                 }
             }
         }
+        // Concrete physical registers replaced VRegOps; invalidate cached InstEffects so verifiers see them!
+        fn.effects_valid = false;
     }
 };
 

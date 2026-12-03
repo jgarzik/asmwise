@@ -5,7 +5,7 @@ from pathlib import Path
 import tomllib
 
 
-def _bitmask_words(bits: list[int], total_words: int = 4) -> list[int]:
+def _bitmask_words(bits: list[int], total_words: int = 2) -> list[int]:
     words = [0] * total_words
     for b in bits:
         words[b // 64] |= 1 << (b % 64)
@@ -36,22 +36,23 @@ def _build_x86_regs(doc: dict) -> tuple[list[dict], list[dict]]:
 
     for g in doc["gpr_families"]:
         hw = g["hw"]
-        base = hw * 8
+        # 4 independent sub-units per GPR (lo8, hi8, bits16..31, bits32..63) -> 64 bits total for all 16 GPRs
+        base = hw * 4
         p = g["r64"]
-        add_reg(g["r64"], hw, "Gpr", 64, p, list(range(base, base + 8)), False, g["dwarf"], g["seh"])
-        add_reg(g["r32"], hw, "Gpr", 32, p, list(range(base, base + 4)), True, g["dwarf"], g["seh"])
-        add_reg(g["r16"], hw, "Gpr", 16, p, list(range(base, base + 2)), False, g["dwarf"], g["seh"])
+        add_reg(g["r64"], hw, "Gpr", 64, p, [base, base + 1, base + 2, base + 3], False, g["dwarf"], g["seh"])
+        add_reg(g["r32"], hw, "Gpr", 32, p, [base, base + 1, base + 2], True, g["dwarf"], g["seh"])
+        add_reg(g["r16"], hw, "Gpr", 16, p, [base, base + 1], False, g["dwarf"], g["seh"])
         add_reg(g["r8l"], hw, "Gpr", 8, p, [base], False, g["dwarf"], g["seh"])
         if g["r8h"]:
             add_reg(g["r8h"], hw + 4, "GprHigh8", 8, p, [base + 1], False, g["dwarf"], g["seh"])
 
-    xmm_base = doc["xmm_unit_base"]
+    xmm_base = 64
     xmm_dwarf = doc["xmm_dwarf_base"]
     for i in range(doc["xmm_count"]):
         name = f"xmm{i}"
         add_reg(name, i, "Vec", 128, name, [xmm_base + i], False, xmm_dwarf + i, 16 + i)
 
-    add_reg("rip", 0, "Ip", 64, "rip", [doc["rip_unit"]], False, doc["rip_dwarf"], 255)
+    add_reg("rip", 0, "Ip", 64, "rip", [xmm_base + doc["xmm_count"]], False, doc["rip_dwarf"], 255)
     return regs, doc["flags"]["bits"]
 
 
@@ -131,6 +132,12 @@ def _emit_arch_regs_header(out_path: Path, ns: str, regs: list[dict], flags: lis
     ]
     for fl in flags:
         lines.append(f"    FLAG_{fl['name']} = 1u << {fl['bit']},")
+    # Precompute O(1) subregister projections (64/32/16/8) per (parent, bank)
+    sub_lookup: dict[tuple[str, str, int], str] = {}
+    for r in regs:
+        if r["bank"] in ("Gpr", "Sp"):
+            sub_lookup[(r["parent"], r["bank"], r["bits"])] = r["enum"]
+
     lines += [
         "};",
         "",
@@ -141,19 +148,30 @@ def _emit_arch_regs_header(out_path: Path, ns: str, regs: list[dict], flags: lis
         "    RegBank bank;",
         "    uint16_t bits;",
         "    Reg parent;",
-        "    std::array<uint64_t, 4> unit_mask;",
+        "    std::array<uint64_t, 2> unit_mask;",
         "    bool zero_extends_parent;",
         "    uint8_t dwarf_reg;",
         "    uint8_t seh_reg;",
+        "    Reg sub64;",
+        "    Reg sub32;",
+        "    Reg sub16;",
+        "    Reg sub8;",
         "};",
         "",
         f"inline constexpr std::array<RegInfo, {len(regs)}> kRegTable = {{{{",
     ]
     for r in regs:
+        p = r["parent"]
+        b = r["bank"]
+        s64 = sub_lookup.get((p, b, 64), "Invalid")
+        s32 = sub_lookup.get((p, b, 32), "Invalid")
+        s16 = sub_lookup.get((p, b, 16), "Invalid")
+        s8 = sub_lookup.get((p, b, 8), "Invalid")
         lines.append(
             f'    {{Reg::{r["enum"]}, "{r["name"]}", {r["hw"]}, RegBank::{r["bank"]}, '
             f'{r["bits"]}, Reg::{r["parent"]}, {{{_fmt_words(r["words"])}}}, '
-            f'{"true" if r["zext"] else "false"}, {r["dwarf"]}, {r["seh"]}}},'
+            f'{"true" if r["zext"] else "false"}, {r["dwarf"]}, {r["seh"]}, '
+            f'Reg::{s64}, Reg::{s32}, Reg::{s16}, Reg::{s8}}},'
         )
     lines += [
         "}};",
@@ -171,13 +189,27 @@ def _emit_arch_regs_header(out_path: Path, ns: str, regs: list[dict], flags: lis
         "}",
         "",
         "[[nodiscard]] constexpr std::optional<Reg> parse_reg(std::string_view s) noexcept {",
-        "    std::size_t lo = 0, hi = kRegNames.size();",
-        "    while (lo < hi) {",
-        "        std::size_t mid = lo + (hi - lo) / 2;",
-        "        if (kRegNames[mid].name == s) return kRegNames[mid].reg;",
-        "        if (kRegNames[mid].name < s) lo = mid + 1; else hi = mid;",
+        "    switch (s.size()) {",
+    ]
+    by_len: dict[int, list[tuple[str, str]]] = {}
+    for name, en in lookup_entries:
+        by_len.setdefault(len(name), []).append((name, en))
+    for length in sorted(by_len):
+        lines.append(f"        case {length}:")
+        by_c0: dict[str, list[tuple[str, str]]] = {}
+        for name, en in by_len[length]:
+            by_c0.setdefault(name[0], []).append((name, en))
+        lines.append("            switch (s[0]) {")
+        for c0 in sorted(by_c0):
+            lines.append(f"                case '{c0}':")
+            for name, en in by_c0[c0]:
+                lines.append(f'                    if (s == "{name}") return Reg::{en};')
+            lines.append("                    return std::nullopt;")
+        lines.append("                default: return std::nullopt;")
+        lines.append("            }")
+    lines += [
+        "        default: return std::nullopt;",
         "    }",
-        "    return std::nullopt;",
         "}",
         "",
         "}  // namespace aw::gen::" + ns,

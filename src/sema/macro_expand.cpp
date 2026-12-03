@@ -206,124 +206,148 @@ fe::StmtId MacroExpander::clone_stmt_with_subst(
 
 void MacroExpander::expand_stmts(std::span<const fe::StmtId> in, std::vector<fe::StmtId>& out,
                                  uint32_t depth) {
-    // Copy slice because recursive expansion may append to ast_.stmt_lists and reallocate it.
+    if (in.empty()) return;
+    // Fast-path: copy slice only if we need to recurse/mutate ast_.stmt_lists.
+    // First reserve out to avoid repeated reallocs.
+    out.reserve(out.size() + in.size());
     std::vector<fe::StmtId> input(in.begin(), in.end());
-    for (fe::StmtId sid : input) {
-        const fe::StmtNode node = ast_.stmts[sid];
+    const bool has_macros = !hir_.macros.empty();
 
-        if (auto* sa = std::get_if<fe::StaticAssertStmt>(&node.kind)) {
+    for (fe::StmtId sid : input) {
+        const auto& kind = ast_.stmts[sid].kind;
+
+        // Ultra-fast path for the 95% common statement kinds (no StmtNode copy!)
+        if (const auto* is = std::get_if<fe::InstStmt>(&kind)) {
+            if (!has_macros) {
+                out.push_back(sid);
+                continue;
+            }
+            auto it = hir_.macros.find(is->mnemonic);
+            if (it == hir_.macros.end()) {
+                out.push_back(sid);
+                continue;
+            }
+            SourceSpan span = ast_.stmts[sid].span;
+            if (depth >= kMaxMacroDepth) {
+                diag_.error(gen::diag_id(gen::DiagCode::E0121), span,
+                            std::format("macro '{}' exceeded recursion depth limit",
+                                        is->mnemonic));
+                continue;
+            }
+            const fe::MacroDecl* mac = it->second;
+            auto args = ast_.operand_lists.get(is->operands);
+            if (args.size() != mac->params.size()) {
+                diag_.error(gen::diag_id(gen::DiagCode::E0120), span,
+                            std::format("macro '{}' expects {} argument(s), got {}",
+                                        mac->name, mac->params.size(), args.size()));
+                continue;
+            }
+            std::unordered_map<std::string_view, fe::OperandId> op_subst;
+            bool ok = true;
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                if (!validate_macro_arg(mac->params[i], args[i])) {
+                    diag_.error(
+                        gen::diag_id(gen::DiagCode::E0122), ast_.operands[args[i]].span,
+                        std::format("macro '{}' argument '{}' does not satisfy parameter kind",
+                                    mac->name, mac->params[i].name));
+                    ok = false;
+                }
+                op_subst[mac->params[i].name] = args[i];
+            }
+            if (!ok) continue;
+
+            uint32_t hid = ++hygiene_counter_;
+            std::unordered_map<std::string_view, std::string_view> lbl_subst;
+            auto raw_body = ast_.stmt_lists.get(mac->body);
+            std::vector<fe::StmtId> body_stmts(raw_body.begin(), raw_body.end());
+            for (fe::StmtId bs : body_stmts) {
+                if (auto* ls = std::get_if<fe::LabelStmt>(&ast_.stmts[bs].kind)) {
+                    std::string fresh = std::format(".__m{}_{}", hid, ls->name);
+                    lbl_subst[ls->name] = interner_.view(interner_.intern(fresh));
+                }
+            }
+
+            std::vector<fe::StmtId> cloned;
+            cloned.reserve(body_stmts.size());
+            for (fe::StmtId bs : body_stmts) {
+                fe::StmtId cs = clone_stmt_with_subst(bs, op_subst, lbl_subst);
+                cloned.push_back(cs);
+            }
+
+            std::size_t before = out.size();
+            expand_stmts(cloned, out, depth + 1);
+
+            if (!mac->clobbers.empty() && out.size() > before) {
+                HirMacroEffect eff;
+                for (auto c : mac->clobbers) eff.clobbers.emplace_back(c);
+                hir_.stmt_macro_effects[out.back().raw] = std::move(eff);
+            }
+            continue;
+        }
+
+        if (std::holds_alternative<fe::LabelStmt>(kind) ||
+            std::holds_alternative<fe::RegDeclStmt>(kind) ||
+            std::holds_alternative<fe::LocalDeclStmt>(kind) ||
+            std::holds_alternative<fe::CallStmt>(kind) ||
+            std::holds_alternative<fe::ReturnStmt>(kind) ||
+            std::holds_alternative<fe::BreakStmt>(kind) ||
+            std::holds_alternative<fe::ContinueStmt>(kind) ||
+            std::holds_alternative<fe::AssignSugarStmt>(kind) ||
+            std::holds_alternative<fe::RawAsmStmt>(kind)) {
+            out.push_back(sid);
+            continue;
+        }
+
+        if (const auto* sa = std::get_if<fe::StaticAssertStmt>(&kind)) {
             auto res = ct_.eval_bool(sa->cond);
             if (res.has_value() && !*res) {
-                diag_.error(gen::diag_id(gen::DiagCode::E0111), node.span,
+                diag_.error(gen::diag_id(gen::DiagCode::E0111), ast_.stmts[sid].span,
                             sa->message.empty() ? "static_assert failed"
                                                 : std::string(sa->message));
             }
             continue;
         }
 
-        if (auto* cif = std::get_if<fe::ComptimeIfStmt>(&node.kind)) {
-            auto res = ct_.eval_bool(cif->cond);
+        if (const auto* cif = std::get_if<fe::ComptimeIfStmt>(&kind)) {
+            auto cond = cif->cond;
+            auto tb = cif->then_body;
+            auto eb = cif->else_body;
+            auto res = ct_.eval_bool(cond);
             if (res.has_value()) {
-                auto branch = *res ? ast_.stmt_lists.get(cif->then_body)
-                                   : ast_.stmt_lists.get(cif->else_body);
+                auto branch = *res ? ast_.stmt_lists.get(tb) : ast_.stmt_lists.get(eb);
                 expand_stmts(branch, out, depth);
             }
             continue;
         }
 
-        if (auto* cfor = std::get_if<fe::ComptimeForStmt>(&node.kind)) {
-            if (auto* fe_fields = std::get_if<fe::FieldsExpr>(&ast_.exprs[cfor->iterable].kind)) {
-                TypeArena copy = hir_.types;
-                TypeId ty = ct_.resolve_type_expr(fe_fields->type, copy);
-                if (ty.is_valid()) {
-                    if (auto* st = std::get_if<StructType>(&copy.get(ty).kind)) {
-                        auto raw_body = ast_.stmt_lists.get(cfor->body);
-                        std::vector<fe::StmtId> body_copy(raw_body.begin(), raw_body.end());
-                        std::unordered_map<std::string_view, fe::OperandId> empty_op;
-                        std::unordered_map<std::string_view, std::string_view> empty_lbl;
-                        for (const auto& f : st->fields) {
-                            ct_.push_field_var(std::string(cfor->var_name),
-                                               ComptimeFieldBinding{f.name, f.offset, f.size});
-                            // Clone and materialize comptime field expressions for this iteration.
-                            std::vector<fe::StmtId> cloned;
-                            cloned.reserve(body_copy.size());
-                            for (fe::StmtId bs : body_copy) {
-                                cloned.push_back(clone_stmt_with_subst(bs, empty_op, empty_lbl));
-                            }
-                            expand_stmts(cloned, out, depth);
-                            ct_.pop_field_var(std::string(cfor->var_name));
+        if (const auto* cfor = std::get_if<fe::ComptimeForStmt>(&kind)) {
+            auto iter_expr = cfor->iterable;
+            auto var_name = cfor->var_name;
+            auto cfor_body = cfor->body;
+            if (auto* fe_fields = std::get_if<fe::FieldsExpr>(&ast_.exprs[iter_expr].kind)) {
+                if (const StructType* st = ct_.resolve_struct_readonly(fe_fields->type)) {
+                    auto raw_body = ast_.stmt_lists.get(cfor_body);
+                    std::vector<fe::StmtId> body_copy(raw_body.begin(), raw_body.end());
+                    std::unordered_map<std::string_view, fe::OperandId> empty_op;
+                    std::unordered_map<std::string_view, std::string_view> empty_lbl;
+                    for (const auto& f : st->fields) {
+                        ct_.push_field_var(std::string(var_name),
+                                           ComptimeFieldBinding{f.name, f.offset, f.size});
+                        std::vector<fe::StmtId> cloned;
+                        cloned.reserve(body_copy.size());
+                        for (fe::StmtId bs : body_copy) {
+                            cloned.push_back(clone_stmt_with_subst(bs, empty_op, empty_lbl));
                         }
+                        expand_stmts(cloned, out, depth);
+                        ct_.pop_field_var(var_name);
                     }
                 }
             }
             continue;
         }
 
-        // Check if InstStmt invokes a defined semantic macro!
-        if (auto* is = std::get_if<fe::InstStmt>(&node.kind)) {
-            if (auto it = hir_.macros.find(std::string(is->mnemonic)); it != hir_.macros.end()) {
-                if (depth >= kMaxMacroDepth) {
-                    diag_.error(gen::diag_id(gen::DiagCode::E0121), node.span,
-                                std::format("macro '{}' exceeded recursion depth limit",
-                                            is->mnemonic));
-                    continue;
-                }
-                const fe::MacroDecl* mac = it->second;
-                auto args = ast_.operand_lists.get(is->operands);
-                if (args.size() != mac->params.size()) {
-                    diag_.error(gen::diag_id(gen::DiagCode::E0120), node.span,
-                                std::format("macro '{}' expects {} argument(s), got {}",
-                                            mac->name, mac->params.size(), args.size()));
-                    continue;
-                }
-                std::unordered_map<std::string_view, fe::OperandId> op_subst;
-                bool ok = true;
-                for (std::size_t i = 0; i < args.size(); ++i) {
-                    if (!validate_macro_arg(mac->params[i], args[i])) {
-                        diag_.error(
-                            gen::diag_id(gen::DiagCode::E0122), ast_.operands[args[i]].span,
-                            std::format("macro '{}' argument '{}' does not satisfy parameter kind",
-                                        mac->name, mac->params[i].name));
-                        ok = false;
-                    }
-                    op_subst[mac->params[i].name] = args[i];
-                }
-                if (!ok) continue;
-
-                // Hygiene: rename internal labels defined in macro body.
-                // Copy body_stmts before cloning because clone_stmt_with_subst may grow stmt_lists.
-                uint32_t hid = ++hygiene_counter_;
-                std::unordered_map<std::string_view, std::string_view> lbl_subst;
-                auto raw_body = ast_.stmt_lists.get(mac->body);
-                std::vector<fe::StmtId> body_stmts(raw_body.begin(), raw_body.end());
-                for (fe::StmtId bs : body_stmts) {
-                    if (auto* ls = std::get_if<fe::LabelStmt>(&ast_.stmts[bs].kind)) {
-                        std::string fresh = std::format(".__m{}_{}", hid, ls->name);
-                        lbl_subst[ls->name] = interner_.view(interner_.intern(fresh));
-                    }
-                }
-
-                std::vector<fe::StmtId> cloned;
-                cloned.reserve(body_stmts.size());
-                for (fe::StmtId bs : body_stmts) {
-                    fe::StmtId cs = clone_stmt_with_subst(bs, op_subst, lbl_subst);
-                    cloned.push_back(cs);
-                }
-
-                std::size_t before = out.size();
-                expand_stmts(cloned, out, depth + 1);
-
-                // Attach declared macro clobbers to the last expanded statement for liveness/flag checking
-                if (!mac->clobbers.empty() && out.size() > before) {
-                    HirMacroEffect eff;
-                    for (auto c : mac->clobbers) eff.clobbers.emplace_back(c);
-                    hir_.stmt_macro_effects[out.back().raw] = std::move(eff);
-                }
-                continue;
-            }
-        }
-
-        // Recursively expand nested blocks (`scope`, `if`, `while`, `loop`, `unchecked`, `optimize`)
+        // Recursively expand nested blocks (`scope`, `if`, `while`, `loop`, `unchecked`, `optimize`, `match`)
+        const fe::StmtNode node = ast_.stmts[sid];
         if (auto* sc = std::get_if<fe::ScopeStmt>(&node.kind)) {
             std::vector<fe::StmtId> inner;
             expand_stmts(ast_.stmt_lists.get(sc->body), inner, depth);

@@ -56,14 +56,25 @@ Result<uint32_t> ModuleLoader::load_file(const std::string& path) {
                                       std::format("cyclic module import involving '{}'", path)));
     }
 
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         return unexpected(diag_.error(gen::diag_id(gen::DiagCode::E0100), SourceSpan{},
                                       std::format("cannot open source file '{}'", path)));
     }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    FileId fid = sm_.add_file(path, ss.str());
+    auto sz = ifs.tellg();
+    std::string content;
+    if (sz > 0) {
+        content.resize(static_cast<std::size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(content.data(), sz);
+        content.resize(static_cast<std::size_t>(ifs.gcount()));
+    } else if (sz < 0) {
+        ifs.clear();
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        content = std::move(ss).str();
+    }
+    FileId fid = sm_.add_file(path, std::move(content));
     return parse_and_resolve_imports(fid, key, canonical_p.parent_path());
 }
 

@@ -24,13 +24,13 @@ enum class RelocKind : uint8_t {
 struct EncodedReloc {
     uint32_t offset = 0;
     RelocKind kind = RelocKind::None;
-    std::string symbol;
+    std::string_view symbol{};
     int64_t addend = 0;
 };
 
 struct EncodeOutput {
-    std::vector<uint8_t> bytes;
-    std::vector<EncodedReloc> relocs;
+    SmallBytes<8> bytes;
+    SmallArray<EncodedReloc, 2> relocs;
 };
 
 [[nodiscard]] Result<EncodeOutput> encode_inst(

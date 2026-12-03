@@ -23,15 +23,18 @@ public:
     [[nodiscard]] Result<int64_t> eval_int(fe::ExprId eid) const;
     [[nodiscard]] Result<bool> eval_bool(fe::ExprId eid) const;
     [[nodiscard]] TypeId resolve_type_expr(fe::TypeExprId tid, TypeArena& types) const;
+    [[nodiscard]] std::optional<uint64_t> eval_sizeof(fe::TypeExprId tid) const;
+    [[nodiscard]] std::optional<uint64_t> eval_alignof(fe::TypeExprId tid) const;
+    [[nodiscard]] const StructType* resolve_struct_readonly(fe::TypeExprId tid) const;
 
     void push_field_var(std::string var_name, ComptimeFieldBinding binding);
-    void pop_field_var(const std::string& var_name);
+    void pop_field_var(std::string_view var_name);
 
 private:
     const fe::AstContext& ast_;
     const HirModule& hir_;
     DiagEngine& diag_;
-    std::unordered_map<std::string, ComptimeFieldBinding> field_vars_;
+    StringMap<ComptimeFieldBinding> field_vars_;
 };
 
 }  // namespace aw::sema

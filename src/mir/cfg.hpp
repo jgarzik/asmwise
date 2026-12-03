@@ -4,9 +4,10 @@
 #include "arch/x86_64/encode.hpp"
 #include "mir/mir.hpp"
 
+#include <algorithm>
 #include <format>
-#include <queue>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +22,76 @@ template <arch::TargetArch Arch>
     }
 }
 
+// Fast O(1) FlowKind query without computing full read/write/clobber UnitMasks.
+template <arch::TargetArch Arch>
+[[nodiscard]] inline gen::FlowKind inst_flow(const MirInst<Arch>& inst) noexcept {
+    if constexpr (std::is_same_v<Arch, arch::X86_64>) {
+        if (inst.mnemonic == "jmp") {
+            if (!inst.ops.empty() && std::holds_alternative<LabelOp>(inst.ops[0])) {
+                return gen::FlowKind::BranchUncond;
+            }
+            return gen::FlowKind::IndirectJump;
+        }
+    }
+    auto cands = Arch::lookup_mnemonic(inst.mnemonic);
+    return cands.empty() ? gen::FlowKind::Fallthrough : cands[0].flow;
+}
+
+// Compute reachable bitmask and Reverse Post-Order (RPO) once per CFG via iterative DFS.
+template <arch::TargetArch Arch>
+void compute_cfg_order(const MirFunc<Arch>& fn) {
+    const std::size_t n = fn.blocks.size();
+    fn.reachable.assign(n, 0);
+    fn.rpo.clear();
+    if (n == 0) return;
+
+    fn.rpo.reserve(n);
+    // Iterative DFS for post-order (avoids recursion stack overflow on deep CFGs)
+    struct Frame { uint32_t u; uint32_t edge_idx; };
+    std::vector<Frame> stack;
+    stack.reserve(std::min<std::size_t>(n, 64));
+
+    fn.reachable[0] = 1;
+    stack.push_back(Frame{0, 0});
+
+    while (!stack.empty()) {
+        auto& f = stack.back();
+        const auto& succs = fn.blocks[f.u].succs;
+        if (f.edge_idx < succs.size()) {
+            uint32_t v = succs[f.edge_idx++].raw;
+            if (v < n && !fn.reachable[v]) {
+                fn.reachable[v] = 1;
+                stack.push_back(Frame{v, 0});
+            }
+        } else {
+            fn.rpo.push_back(f.u);
+            stack.pop_back();
+        }
+    }
+    std::reverse(fn.rpo.begin(), fn.rpo.end());
+}
+
+// Lazily compute per-instruction InstEffects cache ONCE per function.
+template <arch::TargetArch Arch>
+void ensure_effects_cache(const MirFunc<Arch>& fn) {
+    if (fn.effects_valid) return;
+    const std::size_t nb = fn.blocks.size();
+    fn.block_inst_base.resize(nb);
+    uint32_t total = 0;
+    for (std::size_t bi = 0; bi < nb; ++bi) {
+        fn.block_inst_base[bi] = total;
+        total += static_cast<uint32_t>(fn.blocks[bi].insts.size());
+    }
+    fn.cached_effects.resize(total);
+    uint32_t pos = 0;
+    for (std::size_t bi = 0; bi < nb; ++bi) {
+        for (const auto& inst : fn.blocks[bi].insts) {
+            fn.cached_effects[pos++] = inst_effects(inst);
+        }
+    }
+    fn.effects_valid = true;
+}
+
 template <arch::TargetArch Arch>
 class CfgBuildPass {
 public:
@@ -29,45 +100,68 @@ public:
     void run(MirModule<Arch>& mod, DiagEngine&) {
         for (auto& fn : mod.functions) {
             if (fn.is_extern || fn.blocks.empty()) continue;
-            build_func_cfg(fn);
+            build_func_cfg(fn, mod.strings.get());
         }
     }
 
-    static void build_func_cfg(MirFunc<Arch>& fn) {
-        // Step 1: Split blocks immediately after any control-transfer instruction in mid-block
-        // so every block is a true single-entry, single-exit basic block for dataflow analysis.
-        std::vector<MirBlock<Arch>> split_blocks;
-        split_blocks.reserve(fn.blocks.size());
-        uint32_t split_id = 0;
+    static void build_func_cfg(MirFunc<Arch>& fn, StringInterner* interner = nullptr) {
+        // Step 1: Check whether any block has a mid-block terminator needing splitting.
+        auto is_term_flow = [](gen::FlowKind f) noexcept -> bool {
+            return f == gen::FlowKind::BranchCond ||
+                   f == gen::FlowKind::BranchUncond ||
+                   f == gen::FlowKind::Ret ||
+                   f == gen::FlowKind::Trap ||
+                   f == gen::FlowKind::IndirectJump;
+        };
 
-        for (auto& blk : fn.blocks) {
-            MirBlock<Arch> cur;
-            cur.label = std::move(blk.label);
-            cur.is_cold = blk.is_cold;
-            for (std::size_t i = 0; i < blk.insts.size(); ++i) {
-                auto eff = inst_effects(blk.insts[i]);
-                cur.insts.push_back(std::move(blk.insts[i]));
-                bool is_term = (eff.flow == gen::FlowKind::BranchCond ||
-                                eff.flow == gen::FlowKind::BranchUncond ||
-                                eff.flow == gen::FlowKind::Ret ||
-                                eff.flow == gen::FlowKind::Trap ||
-                                eff.flow == gen::FlowKind::IndirectJump);
-                if (is_term && i + 1 < blk.insts.size()) {
-                    cur.id = BlockId{static_cast<uint32_t>(split_blocks.size())};
-                    split_blocks.push_back(std::move(cur));
-                    cur = MirBlock<Arch>{};
-                    cur.label = std::format(".__split_{}", ++split_id);
-                    cur.is_cold = blk.is_cold;
+        bool needs_split = false;
+        for (const auto& blk : fn.blocks) {
+            if (blk.insts.size() <= 1) continue;
+            for (std::size_t i = 0; i + 1 < blk.insts.size(); ++i) {
+                if (is_term_flow(inst_flow(blk.insts[i]))) {
+                    needs_split = true;
+                    break;
                 }
             }
-            cur.id = BlockId{static_cast<uint32_t>(split_blocks.size())};
-            split_blocks.push_back(std::move(cur));
+            if (needs_split) break;
         }
-        fn.blocks = std::move(split_blocks);
 
-        // Step 2: Connect CFG successor and predecessor edges.
-        std::unordered_map<std::string, BlockId> label_map;
-        for (auto& b : fn.blocks) {
+        if (needs_split) {
+            std::vector<MirBlock<Arch>> split_blocks;
+            split_blocks.reserve(fn.blocks.size() * 2);
+            uint32_t split_id = 0;
+
+            for (auto& blk : fn.blocks) {
+                MirBlock<Arch> cur;
+                cur.label = blk.label;
+                cur.is_cold = blk.is_cold;
+                cur.insts.reserve(blk.insts.size());
+                for (std::size_t i = 0; i < blk.insts.size(); ++i) {
+                    bool is_term = is_term_flow(inst_flow(blk.insts[i]));
+                    cur.insts.push_back(blk.insts[i]);
+                    if (is_term && i + 1 < blk.insts.size()) {
+                        cur.id = BlockId{static_cast<uint32_t>(split_blocks.size())};
+                        split_blocks.push_back(std::move(cur));
+                        cur = MirBlock<Arch>{};
+                        if (interner) {
+                            std::string s = std::format(".__split_{}", ++split_id);
+                            cur.label = interner->view(interner->intern(s));
+                        }
+                        cur.is_cold = blk.is_cold;
+                    }
+                }
+                cur.id = BlockId{static_cast<uint32_t>(split_blocks.size())};
+                split_blocks.push_back(std::move(cur));
+            }
+            fn.blocks = std::move(split_blocks);
+        }
+
+        // Step 2: Connect CFG successor and predecessor edges (using string_view map, zero string copies!).
+        std::unordered_map<std::string_view, BlockId> label_map;
+        label_map.reserve(fn.blocks.size());
+        for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+            auto& b = fn.blocks[bi];
+            b.id = BlockId{static_cast<uint32_t>(bi)};
             b.succs.clear();
             b.preds.clear();
             if (!b.label.empty()) label_map[b.label] = b.id;
@@ -85,10 +179,12 @@ public:
             auto& blk = fn.blocks[bi];
             bool falls_through = true;
 
-            for (auto& inst : blk.insts) {
-                auto eff = inst_effects(inst);
-                if (eff.flow == gen::FlowKind::BranchUncond ||
-                    eff.flow == gen::FlowKind::BranchCond) {
+            if (!blk.insts.empty()) {
+                // After Step 1 splitting, only the LAST instruction can be a terminator!
+                auto& inst = blk.insts.back();
+                auto flow = inst_flow(inst);
+                if (flow == gen::FlowKind::BranchUncond ||
+                    flow == gen::FlowKind::BranchCond) {
                     for (auto& op : inst.ops) {
                         if (auto* lbl = std::get_if<LabelOp>(&op)) {
                             if (auto it = label_map.find(lbl->name); it != label_map.end()) {
@@ -97,15 +193,13 @@ public:
                             }
                         }
                     }
-                    if (eff.flow == gen::FlowKind::BranchUncond) {
+                    if (flow == gen::FlowKind::BranchUncond) {
                         falls_through = false;
-                        break;
                     }
-                } else if (eff.flow == gen::FlowKind::Ret ||
-                           eff.flow == gen::FlowKind::Trap ||
-                           eff.flow == gen::FlowKind::IndirectJump) {
+                } else if (flow == gen::FlowKind::Ret ||
+                           flow == gen::FlowKind::Trap ||
+                           flow == gen::FlowKind::IndirectJump) {
                     falls_through = false;
-                    break;
                 }
             }
 
@@ -113,26 +207,26 @@ public:
                 add_edge(blk.id, BlockId{static_cast<uint32_t>(bi + 1)});
             }
         }
+
+        compute_cfg_order(fn);
+        fn.cfg_valid = true;
+        fn.effects_valid = false;
     }
 };
 
 template <arch::TargetArch Arch>
-[[nodiscard]] std::vector<bool> compute_reachable(const MirFunc<Arch>& fn) {
-    std::vector<bool> vis(fn.blocks.size(), false);
-    if (fn.blocks.empty()) return vis;
-    std::queue<uint32_t> q;
-    vis[0] = true;
-    q.push(0);
-    while (!q.empty()) {
-        uint32_t u = q.front();
-        q.pop();
-        for (BlockId v : fn.blocks[u].succs) {
-            if (!vis[v.raw]) {
-                vis[v.raw] = true;
-                q.push(v.raw);
-            }
-        }
+[[nodiscard]] const std::vector<uint8_t>& get_reachable(const MirFunc<Arch>& fn) {
+    if (!fn.cfg_valid || fn.reachable.size() != fn.blocks.size()) {
+        compute_cfg_order(fn);
     }
+    return fn.reachable;
+}
+
+template <arch::TargetArch Arch>
+[[nodiscard]] std::vector<bool> compute_reachable(const MirFunc<Arch>& fn) {
+    const auto& r = get_reachable(fn);
+    std::vector<bool> vis(r.size(), false);
+    for (std::size_t i = 0; i < r.size(); ++i) vis[i] = (r[i] != 0);
     return vis;
 }
 

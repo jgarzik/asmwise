@@ -4,7 +4,6 @@
 #include "mir/mir.hpp"
 
 #include <concepts>
-#include <queue>
 #include <vector>
 
 namespace aw::mir {
@@ -15,7 +14,9 @@ struct DataflowResult {
     std::vector<State> out;
 };
 
-// Generic forward fixpoint worklist solver over MirFunc<Arch>.
+// Generic RPO-ordered forward fixpoint worklist solver over MirFunc<Arch>.
+// Uses cached `fn.rpo` / `fn.reachable` (zero redundant BFS, zero std::queue/deque allocs)
+// and skips successor propagation when block out-state is unchanged.
 // `transfer_block(block_id, in_state) -> out_state`
 // `join_states(lhs, rhs) -> joined_state` (must be monotone & finite height).
 template <arch::TargetArch Arch, typename State, typename TransferFn, typename JoinFn>
@@ -31,41 +32,45 @@ template <arch::TargetArch Arch, typename State, typename TransferFn, typename J
     res.out.assign(n, bottom_state);
     if (n == 0) return res;
 
-    auto reach = compute_reachable(fn);
-    std::vector<bool> initialized(n, false);
-    std::vector<bool> in_queue(n, false);
-    std::queue<uint32_t> q;
+    if (!fn.cfg_valid || fn.reachable.size() != n) {
+        compute_cfg_order(fn);
+    }
+
+    std::vector<uint8_t> initialized(n, 0);
+    std::vector<uint8_t> out_valid(n, 0);
+    std::vector<uint8_t> dirty(n, 0);
 
     res.in[0] = entry_state;
-    initialized[0] = true;
-    q.push(0);
-    in_queue[0] = true;
+    initialized[0] = 1;
+    dirty[0] = 1;
 
-    while (!q.empty()) {
-        uint32_t u = q.front();
-        q.pop();
-        in_queue[u] = false;
-        if (!reach[u]) continue;
+    bool any_dirty = true;
+    while (any_dirty) {
+        any_dirty = false;
+        for (uint32_t u : fn.rpo) {
+            if (!dirty[u]) continue;
+            dirty[u] = 0;
 
-        State new_out = transfer_block(BlockId{u}, res.in[u]);
-        res.out[u] = std::move(new_out);
+            State new_out = transfer_block(BlockId{u}, res.in[u]);
+            if (out_valid[u] && new_out == res.out[u]) {
+                continue;
+            }
+            res.out[u] = std::move(new_out);
+            out_valid[u] = 1;
 
-        for (BlockId succ : fn.blocks[u].succs) {
-            uint32_t v = succ.raw;
-            if (!initialized[v]) {
-                res.in[v] = res.out[u];
-                initialized[v] = true;
-                if (!in_queue[v]) {
-                    q.push(v);
-                    in_queue[v] = true;
-                }
-            } else {
-                State merged = join_states(res.in[v], res.out[u]);
-                if (!(merged == res.in[v])) {
-                    res.in[v] = std::move(merged);
-                    if (!in_queue[v]) {
-                        q.push(v);
-                        in_queue[v] = true;
+            for (BlockId succ : fn.blocks[u].succs) {
+                uint32_t v = succ.raw;
+                if (!initialized[v]) {
+                    res.in[v] = res.out[u];
+                    initialized[v] = 1;
+                    dirty[v] = 1;
+                    any_dirty = true;
+                } else {
+                    State merged = join_states(res.in[v], res.out[u]);
+                    if (!(merged == res.in[v])) {
+                        res.in[v] = std::move(merged);
+                        dirty[v] = 1;
+                        any_dirty = true;
                     }
                 }
             }

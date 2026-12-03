@@ -7,8 +7,6 @@
 #include "mir/mir.hpp"
 
 #include <format>
-#include <optional>
-#include <unordered_set>
 
 namespace aw::mir {
 
@@ -38,12 +36,11 @@ private:
         bool operator==(const StackState&) const noexcept = default;
     };
 
-    static arch::UnitMask callee_saved_mask(gen::AbiKind abi) {
+    static arch::UnitMask callee_saved_mask(gen::AbiKind abi) noexcept {
         arch::UnitMask m;
         const auto& desc = gen::abi_desc(abi);
         for (uint8_t i = 0; i < desc.callee_saved_count; ++i) {
             auto r = static_cast<typename Arch::Reg>(desc.callee_saved[i]);
-            // SP/FP handled explicitly via frame/stack analysis
             if (r == Arch::kStackPtr) continue;
             m |= Arch::reg_unit_mask(r);
         }
@@ -51,8 +48,9 @@ private:
     }
 
     void verify_func(const MirFunc<Arch>& fn, DiagEngine& diag) {
+        ensure_effects_cache(fn);
         const auto& abi = gen::abi_desc(fn.abi);
-        arch::UnitMask cs_mask = callee_saved_mask(fn.abi);
+        const arch::UnitMask cs_mask = callee_saved_mask(fn.abi);
 
         StackState entry;
         entry.valid = true;
@@ -61,9 +59,10 @@ private:
         StackState bottom;
         bool reported_merge = false;
 
-        auto transfer_inst = [&](const MirInst<Arch>& inst, StackState& st, bool emit_diags) {
+        auto transfer_inst = [&](std::size_t bi, std::size_t ii, const MirInst<Arch>& inst,
+                                 StackState& st, bool emit_diags) {
             if (inst.is_raw_asm || (inst.unchecked_mask & CHK_STACK) != 0) return;
-            auto eff = inst_effects(inst);
+            const auto& eff = fn.effect(bi, ii);
 
             // Track push/pop / stp/ldp save & restore of callee-saved regs
             if constexpr (std::is_same_v<Arch, arch::X86_64>) {
@@ -87,7 +86,7 @@ private:
                     st.clobbered_callee = st.clobbered_callee.difference(rbp_m);
                 }
             } else {
-                auto is_stack_mem = [](const MirOperand<Arch>& op) -> bool {
+                auto is_stack_mem = [](const MirOperand<Arch>& op) noexcept -> bool {
                     if (auto* m = std::get_if<MemOp<Arch>>(&op)) {
                         return m->base.has_value() &&
                                (*m->base == gen::aarch64::Reg::SP ||
@@ -118,17 +117,16 @@ private:
                 }
             }
 
-            // Record callee-saved modification: track both unsaved writes and writes to saved
-            // registers (which must still be restored via pop/ldp/leave before return!).
             if (inst.mnemonic != "pop" && inst.mnemonic != "ldp" && inst.mnemonic != "leave") {
                 arch::UnitMask written_cs = eff.writes & cs_mask;
-                arch::UnitMask unsaved = written_cs.difference(st.saved_callee);
-                arch::UnitMask mod_saved = written_cs & st.saved_callee;
-                if (unsaved.any()) st.clobbered_callee |= unsaved;
-                if (mod_saved.any()) st.modified_saved_callee |= mod_saved;
+                if (written_cs.any()) {
+                    arch::UnitMask unsaved = written_cs.difference(st.saved_callee);
+                    arch::UnitMask mod_saved = written_cs & st.saved_callee;
+                    if (unsaved.any()) st.clobbered_callee |= unsaved;
+                    if (mod_saved.any()) st.modified_saved_callee |= mod_saved;
+                }
             }
 
-            // Check call-site stack alignment (`E0402`) BEFORE applying delta
             if (emit_diags && eff.flow == gen::FlowKind::Call && !st.dynamic && !st.conflict) {
                 int32_t total_off = static_cast<int32_t>(abi.entry_stack_misalign) - st.depth;
                 int32_t align = static_cast<int32_t>(abi.stack_align);
@@ -141,14 +139,12 @@ private:
                 }
             }
 
-            // Apply stack delta
             if (eff.stack_dynamic && inst.mnemonic != "leave") {
                 st.dynamic = true;
             } else if (inst.mnemonic != "leave") {
                 st.depth += eff.stack_delta;
             }
 
-            // Check return invariants (`E0404` & `E0403`)
             if (emit_diags && eff.flow == gen::FlowKind::Ret) {
                 if (!st.dynamic && !st.conflict && st.depth != 0) {
                     diag.error(
@@ -168,13 +164,14 @@ private:
 
         auto transfer_block = [&](BlockId bid, const StackState& in_st) -> StackState {
             StackState st = in_st;
-            for (const auto& inst : fn.blocks[bid.raw].insts) {
-                transfer_inst(inst, st, false);
+            const auto& insts = fn.blocks[bid.raw].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                transfer_inst(bid.raw, ii, insts[ii], st, false);
             }
             return st;
         };
 
-        auto join = [&](const StackState& a, const StackState& b) -> StackState {
+        auto join = [&](const StackState& a, const StackState& b) noexcept -> StackState {
             if (!a.valid) return b;
             if (!b.valid) return a;
             StackState r = a;
@@ -190,9 +187,8 @@ private:
         };
 
         auto df = solve_forward<Arch>(fn, entry, bottom, transfer_block, join);
-        auto reach = compute_reachable(fn);
+        const auto& reach = get_reachable(fn);
 
-        // Emit diagnostics on converged states
         for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
             if (!reach[bi]) continue;
             const auto& blk = fn.blocks[bi];
@@ -205,8 +201,8 @@ private:
                 reported_merge = true;
             }
             StackState st = df.in[bi];
-            for (const auto& inst : blk.insts) {
-                transfer_inst(inst, st, true);
+            for (std::size_t ii = 0; ii < blk.insts.size(); ++ii) {
+                transfer_inst(bi, ii, blk.insts[ii], st, true);
             }
         }
     }

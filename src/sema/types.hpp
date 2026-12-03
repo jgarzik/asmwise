@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/handles.hpp"
+#include "core/intern.hpp"
 #include "core/source.hpp"
 #include "frontend/ast.hpp"
 
@@ -142,7 +143,7 @@ public:
 
 private:
     Arena<TypeNode, TypeId> types_;
-    std::unordered_map<std::string, TypeId> named_;
+    StringMap<TypeId> named_;
 };
 
 [[nodiscard]] constexpr uint64_t align_up(uint64_t v, uint64_t a) noexcept {

@@ -1,5 +1,6 @@
 #include "arch/aarch64/encode.hpp"
 #include "arch/x86_64/encode.hpp"
+#include "mir/layout.hpp"
 #include "tests/test_harness.hpp"
 
 using namespace aw;
@@ -7,10 +8,10 @@ using namespace aw;
 namespace {
 
 template <typename Arch>
-mir::MirInst<Arch> make_inst(std::string mn, std::vector<mir::MirOperand<Arch>> ops) {
+mir::MirInst<Arch> make_inst(std::string_view mn, std::initializer_list<mir::MirOperand<Arch>> ops) {
     mir::MirInst<Arch> i;
-    i.mnemonic = std::move(mn);
-    i.ops = std::move(ops);
+    i.mnemonic = mn;
+    i.ops = ops;
     return i;
 }
 
@@ -202,4 +203,168 @@ AW_TEST(encode, aarch64_core_encodings) {
         AW_REQUIRE(e.has_value());
         AW_CHECK_EQ(to_hex(e->bytes), std::string{"20fcdfc8"});
     }
+}
+
+AW_TEST(encode, x86_64_optimal_branch_relaxation) {
+    // 1. 60 consecutive short forward `je .L{i+1}; nop` chains must all stay 2-byte rel8 (`74 01`),
+    //    and an outer `jne .end` spanning >127 bytes must relax to 6-byte rel32 with exact displacement.
+    using Op = mir::MirOperand<arch::X86_64>;
+    using BId = mir::BlockId;
+    SourceManager sm;
+    DiagEngine diag;
+    mir::MirModule<arch::X86_64> mod;
+    mod.target = {gen::ArchKind::X86_64, "linux", gen::AbiKind::sysv64};
+
+    mir::MirFunc<arch::X86_64> fn;
+    fn.name = "relax_chain";
+    // Block 0: outer jne .end (block 61)
+    {
+        mir::MirBlock<arch::X86_64> b;
+        b.id = BId{0};
+        b.label = ".entry";
+        b.insts.push_back(make_inst<arch::X86_64>("jne", {Op{mir::LabelOp{".end", BId{61}}}}));
+        fn.blocks.push_back(std::move(b));
+    }
+    // Blocks 1..60: each has `je .L{i+1}` (2 bytes) + `nop` (1 byte) = 3 bytes -> total 180 bytes.
+    for (uint32_t i = 1; i <= 60; ++i) {
+        mir::MirBlock<arch::X86_64> b;
+        b.id = BId{i};
+        b.label = mod.intern_str(".L" + std::to_string(i));
+        uint32_t next_id = i + 1;
+        std::string_view next_lbl = mod.intern_str(next_id == 61 ? ".end" : (".L" + std::to_string(next_id)));
+        b.insts.push_back(make_inst<arch::X86_64>("je", {Op{mir::LabelOp{next_lbl, BId{next_id}}}}));
+        b.insts.push_back(make_inst<arch::X86_64>("nop", {}));
+        fn.blocks.push_back(std::move(b));
+    }
+    // Block 61: ret (1 byte)
+    {
+        mir::MirBlock<arch::X86_64> b;
+        b.id = BId{61};
+        b.label = ".end";
+        b.insts.push_back(make_inst<arch::X86_64>("ret", {}));
+        fn.blocks.push_back(std::move(b));
+    }
+    mod.functions.push_back(std::move(fn));
+
+    auto obj = mir::layout_and_encode(mod, sm, obj::ObjectFormat::ELF64, false, diag);
+    AW_REQUIRE(obj.has_value());
+    // Exact optimal size: 6 (jne rel32) + 60 * (2 + 1) + 1 (ret) = 187 bytes.
+    AW_CHECK_EQ(obj->text_bytes.size(), std::size_t{187});
+    // Outer `jne .end`: 0F 85 <180 as little-endian i32>
+    AW_CHECK_EQ(obj->text_bytes[0], uint8_t{0x0F});
+    AW_CHECK_EQ(obj->text_bytes[1], uint8_t{0x85});
+    AW_CHECK_EQ(obj->text_bytes[2], uint8_t{180});
+    AW_CHECK_EQ(obj->text_bytes[3], uint8_t{0});
+    AW_CHECK_EQ(obj->text_bytes[4], uint8_t{0});
+    AW_CHECK_EQ(obj->text_bytes[5], uint8_t{0});
+    // Every inner `je` stays short: 74 01 90
+    for (std::size_t i = 0; i < 60; ++i) {
+        std::size_t off = 6 + i * 3;
+        AW_CHECK_EQ(obj->text_bytes[off], uint8_t{0x74});
+        AW_CHECK_EQ(obj->text_bytes[off + 1], uint8_t{0x01});
+        AW_CHECK_EQ(obj->text_bytes[off + 2], uint8_t{0x90});
+    }
+    AW_CHECK_EQ(obj->text_bytes[186], uint8_t{0xC3});
+
+    // 2. Cascading relaxation: outer `jmp .done` spans 126 bytes initially (fits rel8!),
+    //    containing an inner `je .far` that relaxes +4 bytes, pushing outer `jmp` to 130 bytes -> must also relax!
+    mir::MirModule<arch::X86_64> mod2;
+    mod2.target = {gen::ArchKind::X86_64, "linux", gen::AbiKind::sysv64};
+    mir::MirFunc<arch::X86_64> fn2;
+    fn2.name = "relax_cascade";
+    {
+        mir::MirBlock<arch::X86_64> b;
+        b.id = BId{0};
+        b.label = ".entry";
+        b.insts.push_back(make_inst<arch::X86_64>("jmp", {Op{mir::LabelOp{".done", BId{2}}}}));
+        fn2.blocks.push_back(std::move(b));
+    }
+    {
+        mir::MirBlock<arch::X86_64> b;
+        b.id = BId{1};
+        b.label = ".mid";
+        b.insts.push_back(make_inst<arch::X86_64>("je", {Op{mir::LabelOp{".far", BId{3}}}}));
+        for (int i = 0; i < 124; ++i) b.insts.push_back(make_inst<arch::X86_64>("nop", {}));
+        fn2.blocks.push_back(std::move(b));
+    }
+    {
+        mir::MirBlock<arch::X86_64> b;
+        b.id = BId{2};
+        b.label = ".done";
+        for (int i = 0; i < 20; ++i) b.insts.push_back(make_inst<arch::X86_64>("nop", {}));
+        b.insts.push_back(make_inst<arch::X86_64>("ret", {}));
+        fn2.blocks.push_back(std::move(b));
+    }
+    {
+        mir::MirBlock<arch::X86_64> b;
+        b.id = BId{3};
+        b.label = ".far";
+        b.insts.push_back(make_inst<arch::X86_64>("ret", {}));
+        fn2.blocks.push_back(std::move(b));
+    }
+    mod2.functions.push_back(std::move(fn2));
+
+    auto obj2 = mir::layout_and_encode(mod2, sm, obj::ObjectFormat::ELF64, false, diag);
+    AW_REQUIRE(obj2.has_value());
+    // Outer jmp (5) + inner je (6) + 124 nops + 20 nops + ret (1) + ret (1) = 157 bytes
+    AW_CHECK_EQ(obj2->text_bytes.size(), std::size_t{157});
+    AW_CHECK_EQ(obj2->text_bytes[0], uint8_t{0xE9});  // jmp rel32
+    AW_CHECK_EQ(obj2->text_bytes[1], uint8_t{130});   // 6 + 124 = 130
+    AW_CHECK_EQ(obj2->text_bytes[2], uint8_t{0});
+    AW_CHECK_EQ(obj2->text_bytes[3], uint8_t{0});
+    AW_CHECK_EQ(obj2->text_bytes[4], uint8_t{0});
+    AW_CHECK_EQ(obj2->text_bytes[5], uint8_t{0x0F});  // je rel32
+    AW_CHECK_EQ(obj2->text_bytes[6], uint8_t{0x84});
+    AW_CHECK_EQ(obj2->text_bytes[7], uint8_t{145});   // 124 + 20 + 1 = 145
+    AW_CHECK_EQ(obj2->text_bytes[8], uint8_t{0});
+    AW_CHECK_EQ(obj2->text_bytes[9], uint8_t{0});
+    AW_CHECK_EQ(obj2->text_bytes[10], uint8_t{0});
+
+    // 3. Exact boundary tests: +127 stays rel8 (2B), +128 widens to rel32 (6B),
+    //    -128 backward stays rel8 (2B), -129 backward widens to rel32 (6B).
+    auto check_fwd = [&](int nops, bool expect_short) {
+        mir::MirModule<arch::X86_64> m;
+        m.target = {gen::ArchKind::X86_64, "linux", gen::AbiKind::sysv64};
+        mir::MirFunc<arch::X86_64> f;
+        f.name = "fwd";
+        mir::MirBlock<arch::X86_64> b0;
+        b0.id = BId{0}; b0.label = ".b0";
+        b0.insts.push_back(make_inst<arch::X86_64>("je", {Op{mir::LabelOp{".b1", BId{1}}}}));
+        for (int i = 0; i < nops; ++i) b0.insts.push_back(make_inst<arch::X86_64>("nop", {}));
+        mir::MirBlock<arch::X86_64> b1;
+        b1.id = BId{1}; b1.label = ".b1";
+        b1.insts.push_back(make_inst<arch::X86_64>("ret", {}));
+        f.blocks.push_back(std::move(b0));
+        f.blocks.push_back(std::move(b1));
+        m.functions.push_back(std::move(f));
+        auto o = mir::layout_and_encode(m, sm, obj::ObjectFormat::ELF64, false, diag);
+        AW_REQUIRE(o.has_value());
+        AW_CHECK_EQ(o->text_bytes[0], expect_short ? uint8_t{0x74} : uint8_t{0x0F});
+        AW_CHECK_EQ(o->text_bytes.size(), static_cast<std::size_t>((expect_short ? 2 : 6) + nops + 1));
+    };
+    check_fwd(127, true);
+    check_fwd(128, false);
+
+    auto check_bwd = [&](int nops, bool expect_short) {
+        // Backward jump from end of nops back to offset 0: disp = -(nops + 2) for rel8.
+        // nops == 126 => disp == -128 (fits rel8); nops == 127 => disp == -129 (must widen to rel32).
+        mir::MirModule<arch::X86_64> m;
+        m.target = {gen::ArchKind::X86_64, "linux", gen::AbiKind::sysv64};
+        mir::MirFunc<arch::X86_64> f;
+        f.name = "bwd";
+        mir::MirBlock<arch::X86_64> b0;
+        b0.id = BId{0}; b0.label = ".top";
+        for (int i = 0; i < nops; ++i) b0.insts.push_back(make_inst<arch::X86_64>("nop", {}));
+        b0.insts.push_back(make_inst<arch::X86_64>("jne", {Op{mir::LabelOp{".top", BId{0}}}}));
+        b0.insts.push_back(make_inst<arch::X86_64>("ret", {}));
+        f.blocks.push_back(std::move(b0));
+        m.functions.push_back(std::move(f));
+        auto o = mir::layout_and_encode(m, sm, obj::ObjectFormat::ELF64, false, diag);
+        AW_REQUIRE(o.has_value());
+        AW_CHECK_EQ(o->text_bytes[static_cast<std::size_t>(nops)],
+                    expect_short ? uint8_t{0x75} : uint8_t{0x0F});
+        AW_CHECK_EQ(o->text_bytes.size(), static_cast<std::size_t>(nops + (expect_short ? 2 : 6) + 1));
+    };
+    check_bwd(126, true);
+    check_bwd(127, false);
 }
