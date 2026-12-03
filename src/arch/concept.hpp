@@ -24,6 +24,7 @@ struct InstEffects {
     FlagMask flags_undef = 0;
     int32_t stack_delta = 0;
     bool stack_dynamic = false;
+    bool mem_write = false;  // an explicit memory operand is written (store / read-modify-write)
     gen::FlowKind flow = gen::FlowKind::Fallthrough;
     gen::MemOrder mem_order = gen::MemOrder::None;
     bool lint_partial_reg = false;

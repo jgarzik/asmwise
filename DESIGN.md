@@ -1,6 +1,6 @@
 # `asmwise` — Architecture & Design Blueprint
 
-A strongly typed, statically verified, zero-overhead native assembler for **x86-64** and **aarch64**, written in **C++23** (`-fno-exceptions -fno-rtti`, zero third-party dependencies) with a massively table-driven TOML/CSV + Python3 codegen pipeline.
+A strongly typed, statically verified, zero-overhead native assembler for **x86-64** and **aarch64**, written in **C++23** (`-fno-exceptions -fno-rtti`; LLVM MC is the only library dependency) with a table-driven TOML/CSV + Python3 codegen pipeline. Status: experimental; see [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) for known verifier gaps.
 
 ---
 
@@ -60,7 +60,7 @@ asmwise/
 │   ├── gen_arch_abi.py         # Generates register/subregister masks & ABI descriptor tables
 │   ├── gen_diag.py             # Generates DiagCode enum & constexpr format metadata
 │   ├── diff_encode_test.py     # Differential byte-for-byte oracle against llvm-mc / nasm / aarch64-linux-gnu-as
-│   └── check_test_coverage.py  # Verifies aggregate tests cover 100% of language features, diag codes, ABIs & formats
+│   └── check_test_coverage.py  # Verifies aggregate tests mention every listed feature, diag code, ABI & format
 ├── build/                      # Generated headers (build/gen/*.hpp), objects, binaries (gitignored)
 ├── src/
 │   ├── core/                   # Foundational C++23 utilities
@@ -98,7 +98,7 @@ asmwise/
 │   │   ├── pass_manager.hpp    # Concepts-based Pipeline<Arch, Passes...> (static dispatch, zero virtuals)
 │   │   ├── cfg.hpp             # CFG construction, dominators, loop detection, reachability
 │   │   ├── dataflow.hpp        # Generic forward/backward fixpoint lattice solver (used by all verifiers)
-│   │   ├── verify_stack.hpp    # Stack depth/alignment, callee-saved preservation, tail-call & unwind CFI emission
+│   │   ├── verify_stack.hpp    # Stack depth/alignment & value-based callee-saved checks (ret and tail jumps)
 │   │   ├── verify_liveness.hpp # Register use-before-init, use-after-clobber, alias collision, context invariants
 │   │   ├── verify_flags.hpp    # Per-bit RFLAGS/NZCV def-use tracking for bound flag handles (`-> cmp_flags`)
 │   │   ├── verify_results.hpp  # `fails(...) must_check` & `ignore_result` branch-narrowing verifier
@@ -162,7 +162,7 @@ asmwise/
 
 ---
 
-## 4. Massively Table-Driven Codegen Pipeline
+## 4. Table-Driven Codegen Pipeline
 
 `make` runs `tools/codegen.py` whenever any file under `data/` changes, producing `build/gen/*.hpp` before compiling C++ sources.
 
@@ -246,7 +246,7 @@ Mir<Arch>  (all passes below are template<TargetArch Arch>, static dispatch)
    │  [5] CFG Builder + Dominators + Reachability
    │  [6] Optional No-Spill Register Allocator (`reg x = auto(...)`, fails on spill)
    │  [7] Static Verification Suite (all powered by shared DataflowLattice<Arch>):
-   │        - Stack depth, call alignment, callee-saved preservation, tail-call validity
+   │        - Stack depth, call alignment, callee-saved values at ret / tail jumps
    │        - Register liveness, use-before-init, use-after-clobber, alias collision, context contracts
    │        - Per-bit CPU flag def-use verification (RFLAGS / NZCV)
    │        - Mandatory error-return (`fails(...) must_check`) verification

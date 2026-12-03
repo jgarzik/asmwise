@@ -1,24 +1,25 @@
 # `asmwise`
 
-**A strongly typed, statically verified, zero-overhead native assembler for x86-64 and aarch64.**
+**An assembler for x86-64 and aarch64 with types, contracts, and static checks.**
 
-`asmwise` occupies the space between traditional assemblers (NASM, GAS) and systems languages (C, Rust, Zig). You retain complete, predictable authority over every physical register, stack slot, flag, and emitted machine instruction — while the assembler performs static verification across every control-flow path to eliminate stack corruption, register clobbers, field-width mismatches, unchecked error returns, resource leaks, and lock violations at assembly time.
+You write ordinary assembly: you pick every register, every instruction, and every stack
+slot, and `asmwise` emits exactly those instructions. On top of that you can declare
+types, struct layouts, calling conventions and contracts (for example "this function can
+fail and the caller must check", or "this pointer must be freed"). `asmwise` then checks
+each function on every control-flow path for mistakes such as stack imbalance,
+callee-saved registers that are not restored, reads of clobbered registers, unchecked
+error returns, and leaked resources.
 
-> **Version:** `0.5.0` · **Website:** [asmwise.io](https://asmwise.io) · **Status:** Complete v1 language & toolchain implementation (Phases 1–6) validated across x86-64 & aarch64 and ELF64 / Mach-O64 / PE-COFF64, including the multi-syntax [`asm2aw`](docs/ASM2AW.md) translator and GNU/macOS `as`-compatible CLI. Read the [Formal Language Specification](spec/SPEC.md) (Single Source of Truth), [User Guide](docs/USER_GUIDE.md), [`asm2aw` Guide](docs/ASM2AW.md), or [DESIGN.md](DESIGN.md).
+> **Version:** `0.5.0` · **Website:** [asmwise.io](https://asmwise.io)
+>
+> **Status: early and experimental.** The checks catch many common mistakes, but they are
+> not a proof of correctness, and each one has known gaps. Read
+> [**docs/LIMITATIONS.md**](docs/LIMITATIONS.md) before relying on them. Bug reports with
+> a small failing program are very welcome.
 
 ---
 
-## Why `asmwise`?
-
-- **Zero-cost abstractions:** Types, register bindings, flag handles, ownership obligations, and lock contracts vanish completely at assembly time.
-- **Predictable machine code:** Default mode emits the exact instructions you write — no hidden register spills, no surprise rewrites. Safe optimizations are strictly opt-in (`-O1` / `optimize`).
-- **Native multi-target & cross-platform:** Direct table-driven **x86-64** and **aarch64** machine-code encoders feeding **LLVM MC** to emit **ELF64**, **Mach-O64**, and **PE/COFF64** object files with default-on **DWARF v5**, **Win64/WinARM64 SEH**, and **Mach-O compact unwind**.
-- **Massively table-driven:** Instruction encodings, register/subregister hierarchies, ABI contracts, pseudo-ops, and diagnostics live in literal TOML/CSV data files compiled into `constexpr` C++23 tables.
-- **Zero runtime dependencies:** Built in C++23 (`-fno-exceptions -fno-rtti`) with a plain GNU `Makefile`, LLVM MC for `.o` output, and Python 3.12 stdlib codegen. Tested in CI on Linux, macOS, and Windows.
-
----
-
-## A Taste of `.aw`
+## Example
 
 ```asm
 struct Item layout(explicit) {
@@ -57,26 +58,77 @@ pub fn item_new(value: u64 @ rdi)
 }
 ```
 
-Every instruction is still yours — yet `asmwise` verifies stack alignment, callee-saved preservation, register liveness across the `malloc` call, struct field widths, error-return checking, and ownership transfer on every exit path, while automatically emitting unwind & DWARF v5 debug info.
+What is checked here: the stack depth is zero and SP is 16-byte aligned at the `malloc`
+call; callee-saved registers are unchanged on both `return`s; `rcx` and the local are
+not read before they are written; `[item.value]` is accessed with an 8-byte register;
+the `must_check` result of `malloc` is handled (`else .error`); and the `owned<Item>` is
+returned on every path. `frame(auto)` builds the prologue/epilogue and unwind info. It
+saves only the frame pointer; any other callee-saved register you write must be saved
+with `save`/`restore` (or `push`/`pop`), and the checker verifies that.
+
+Here is a mistake the checker reports, restoring callee-saved registers in the wrong
+order:
+
+```text
+$ cat swap.aw
+pub fn f() abi(sysv64) {
+    push rbx
+    push r12
+    pop rbx
+    pop r12
+    ret
+}
+$ asmwise --check swap.aw
+error[E0403]: callee-saved register not preserved at return from 'f': 'rbx' holds the entry value of 'r12'; 'r12' holds the entry value of 'rbx'
+ --> swap.aw:6:5
+  |
+6 |     ret
+  |     ^^^
+  = help: restore each callee-saved register from the slot it was saved to (pop / ldp in the reverse order of push / stp)
+```
 
 ---
 
-## Key Language Features
+## What the checks cover
 
-- **Named, lexically scoped registers & subregisters** (`reg count: u64 = rax`, `count.u32`, `scope { ... }`) + optional no-spill symbolic allocation (`reg tmp = auto(caller_saved)`).
-- **Typed memory & aggregates:** `struct`, `union`, `enum`, `bitstruct`, explicit `@ offset` layouts, `static_assert`, field-width verification on `[obj.field]`, and typed static/dispatch-table initializers.
-- **First-class functions & ABIs:** `sysv64`, `win64`, `aapcs64`, `apple_arm64`, `win_arm64`, automatic stack frames (`frame(auto)`), and custom execution environments (`context` / `handler`).
-- **Static verification suite** (checked by default, with granular `unchecked(...)` / `raw_asm` escape hatches):
-  - Control-flow stack depth, alignment, callee-saved, and tail-call verification
-  - Register use-before-init, use-after-clobber, and subregister alias-collision detection
-  - Per-bit CPU flag def-use tracking (`RFLAGS` on x86-64, `NZCV` on aarch64)
-  - Mandatory error-return handling (`fails(...) must_check`, `call ... else`, `ignore_result`)
-  - Linear resource ownership (`owned<T>`, `consume<T>`)
-  - Tag & nullability refinement across `match` and conditional branches
-  - Concurrency contracts (`atomic<T>`, `guarded(mutex)` lock-set checking)
-- **Structured control flow & semantic pseudo-ops:** `if`/`else`/`while`/`loop`/`match`, typed `call f(a, b)` with safe parallel-move resolution, and table-driven pseudo-instructions (`zero`, `br.zero`, `save`/`restore`, `atomic.add`, etc.).
-- **Hygienic typed macros & `comptime`:** Typed AST macros with explicit `clobbers(...)` effects plus `comptime if`/`comptime for` reflection over `fields(T)`, `sizeof`, `offsetof`, and target metadata.
-- **Semantic module imports:** `import "defs.aw"` parsed once and deduplicated (no textual preprocessor).
+Each check runs by default. You can switch it off for a block or a function with
+`unchecked(...)`, or for raw code with `raw_asm { ... }`.
+
+| Check | Codes | What it looks at |
+| --- | --- | --- |
+| Stack & ABI | `E0401`–`E0404` | Consistent stack depth at merges; call-site alignment; zero depth and callee-saved registers holding their entry values at every `ret` and tail jump (tracked by value through registers and stack slots) |
+| Register liveness | `E0500`–`E0501` | Reads of never-written registers; reads of registers clobbered by a call, `syscall` or macro |
+| CPU flags | `E0502`–`E0503` | Flags bound to a named handle (`cmp a, b -> f` … `je f, .x`), tracked per bit |
+| Result checking | `E0504` | `must_check` results handled with `else`, `ignore_result`, or a test |
+| Ownership | `E0600`–`E0601` | `owned<T>` values consumed or returned on every path; no use after consume |
+| Nullability | `E0602` | Nullable results refined before dereference |
+| Locks & atomics | `E0603`–`E0605` | Atomic access to `atomic<T>` fields; required locks held; lock balance |
+| Field widths & aliases | `E0204`, `E0301` | Register width matches typed field; no overlapping live register bindings |
+
+The stack check is also tested against a concrete emulator on thousands of randomly
+generated programs (`tests/unit/test_verify_stack_fuzz.cpp`). The other checks are
+covered by hand-written tests only, and [docs/LIMITATIONS.md](docs/LIMITATIONS.md) lists
+their known false accepts and false rejects.
+
+## Other features
+
+- **Targets:** x86-64 and aarch64, emitting ELF64, Mach-O64 and PE/COFF64 objects via
+  LLVM MC, with DWARF v5 debug info and unwind tables (`.eh_frame`, Win64/WinARM64 SEH,
+  Mach-O compact unwind) on by default.
+- **Calling conventions:** `sysv64`, `win64`, `aapcs64`, `apple_arm64`, `win_arm64`;
+  typed calls `call f(a, b)` with argument moves resolved for you.
+- **Language:** named registers (`reg count: u64 = rax`), structs/unions/enums/
+  bitstructs with checked layouts, `static_assert`, structured `if`/`while`/`loop`/
+  `match`, pseudo-ops (`zero`, `save`/`restore`, `atomic.add`, ...), typed macros with
+  declared clobbers, `comptime` reflection, and `import`.
+- **Instruction coverage:** a subset of each ISA, defined in `data/isa/*.csv`.
+  `make test-diff` compares encodings byte for byte against `llvm-mc`, `nasm` or
+  `aarch64-linux-gnu-as`. Forms outside the tables are rejected (`E0700`).
+- **Optimizations are opt-in.** By default the output is exactly what you wrote.
+  `-O1` / `optimize` enables a few small, safe rewrites.
+- **Existing code:** `asmwise` accepts standard GNU/macOS `as` command-line flags and
+  translates `.s`/`.S` input. The separate `asm2aw` tool converts GAS, NASM, MASM and
+  armasm64 sources to `.aw` ([guide](docs/ASM2AW.md)).
 
 ---
 
@@ -85,8 +137,8 @@ Every instruction is still yours — yet `asmwise` verifies stack alignment, cal
 ### Requirements
 - C++23 compiler: **Clang 18+** or **GCC 13+**
 - **GNU Make**
-- **LLVM 18+ dev libraries** (`llvm-config`, MC object writer for ELF64/Mach-O64/PE-COFF64)
-- **Python 3.12+** (stdlib only — `tomllib`, `csv`)
+- **LLVM 18+ dev libraries** (`llvm-config`; used for object-file writing)
+- **Python 3.12+** (standard library only; used for code generation from the tables)
 - *(Optional, for differential encoder & e2e tests)* `llvm-mc`, `nasm`, `aarch64-linux-gnu-as`, `readelf`, `llvm-objdump`
 
 ### Commands
@@ -95,57 +147,64 @@ Every instruction is still yours — yet `asmwise` verifies stack alignment, cal
 # Build (debug by default; pass BUILD=release or CXX=g++ as desired)
 make
 
-# Run the complete verification suite
+# Run all test suites
 make test
 
 # Individual test suites
-make test-unit      # Zero-dep C++23 unit & IR/pass tests
-make test-diag      # Negative diagnostic tests (every static check & error code)
-make test-diff      # Byte-for-byte differential encoding oracle vs llvm-mc/nasm/aarch64-as
-make test-e2e       # End-to-end assemble -> link -> run & ELF/Mach-O/COFF structural checks
-make test-coverage  # Verifies aggregate tests exercise all language features & diagnostic codes
-make test-spec      # Verifies executable PEG grammar, differential parser fuzzer, spec sync & rule traceability
+make test-unit      # C++ unit tests, including the verifier tests
+make test-diag      # Expected-error fixtures (tests/diagnostics/*.aw)
+make test-diff      # Byte-for-byte encoding comparison vs llvm-mc/nasm/aarch64-as
+make test-e2e       # Assemble, link and run, plus ELF/Mach-O/COFF structure checks
+make test-coverage  # Every listed feature and diagnostic code appears in some test
+make test-spec      # Grammar, doc snippets, and spec/test traceability stay in sync
 ```
+
+CI runs on Linux, macOS and Windows.
 
 ### Example CLI Usage
 
 ```bash
-# Assemble x86-64 Linux ELF64 object (with DWARF v5 + .eh_frame by default)
+# x86-64 Linux ELF64 object (DWARF v5 + .eh_frame by default)
 ./build/asmwise --target x86_64-linux-elf -o foo.o foo.aw
 
-# Assemble aarch64 macOS Mach-O64 object (with compact unwind + DWARF v5)
+# aarch64 macOS Mach-O64 object (compact unwind + DWARF v5)
 ./build/asmwise --target aarch64-macos-macho -o foo.o foo.aw
 
-# Assemble x86-64 Windows PE/COFF64 object (with Win64 SEH .pdata/.xdata)
+# x86-64 Windows PE/COFF64 object (Win64 SEH .pdata/.xdata)
 ./build/asmwise --target x86_64-windows-coff -o foo.obj foo.aw
 
-# Inspect lowered assembly or IR, or run static checks only
+# Static checks only, or inspect the lowered code
 ./build/asmwise --check foo.aw
 ./build/asmwise --emit-asm foo.aw
 ./build/asmwise --dump-mir --dump-cfg foo.aw
 
-# Drop-in GNU/macOS `as` mode (accepts standard OS `as` flags and auto-translates .s/.S/.asm/.nasm)
+# GNU/macOS `as`-compatible mode (standard `as` flags; .s/.S/.asm/.nasm input is translated)
 clang -O2 -S -o - foo.c | ./build/asmwise --64 --noexecstack -o foo.o -
 ./build/asmwise --64 -g --gdwarf-5 -I include/ --defsym STEP=8 -o kernel.o kernel.S
 
-# Standalone multi-syntax assembly translator (GAS AT&T/Intel/AArch64, NASM, MASM, armasm64 -> .aw)
+# Translate other assembly dialects to .aw
 ./build/asm2aw input.asm -o input.aw --stats
 ./build/asm2aw --dialect=nasm -I include/ --out-dir out_aw/ src/*.asm
 ```
 
 ---
 
-## Documentation & Formal Specification
+## Documentation
 
-- **[Formal Language Specification](spec/SPEC.md)** — Authoritative Single Source of Truth with traceable `r[aw.*]` normative rules, formal verifier lattices, and CI-synced tables backed by [spec/lexical.toml](spec/lexical.toml), [spec/grammar.peg](spec/grammar.peg), and [spec/conformance.toml](spec/conformance.toml).
-- **[User Guide & Language Reference](docs/USER_GUIDE.md)** — Practical tutorial & reference for `.aw` syntax, types, ABIs, pseudo-ops, macros, `comptime`, static verification, `-O1` passes, debug/unwind output, OS `as` CLI compatibility, and all diagnostics.
-- **[`asm2aw` Multi-Syntax Translator Guide](docs/ASM2AW.md)** — Translating GAS (AT&T/Intel/AArch64 across Linux/macOS/Windows), NASM/YASM, MASM/ML64, and MSVC `armasm64` sources into `.aw`, including `-I`/`-D`/`-U`/`-E`, `--out-dir` batch workflows, and benchmarks.
-- **[Architecture & Design Blueprint](DESIGN.md)** — Compiler pipeline, C++23 arena/concept idioms, TOML/CSV codegen tables, and milestones.
-- **[Original Design Notes](notes.md)** — Motivation and prior-art survey.
+- **[Limitations](docs/LIMITATIONS.md)**: what each check catches and what it misses.
+- **[User Guide](docs/USER_GUIDE.md)**: syntax, types, ABIs, pseudo-ops, macros,
+  `comptime`, the checks, `-O1`, debug/unwind output, `as` compatibility, and all
+  diagnostics.
+- **[Language Specification](spec/SPEC.md)** (draft): rules with `r[aw.*]` IDs that are
+  mapped to tests, the verifier models, and tables generated from
+  [spec/lexical.toml](spec/lexical.toml), [spec/grammar.peg](spec/grammar.peg) and
+  [spec/conformance.toml](spec/conformance.toml).
+- **[`asm2aw` Guide](docs/ASM2AW.md)**: translating GAS, NASM/YASM, MASM/ML64 and
+  armasm64 sources.
+- **[Design](DESIGN.md)**: compiler pipeline, table formats, and internals.
+- **[Original Design Notes](notes.md)**: motivation and prior-art survey.
 
 ## Architecture Overview
-
-See [DESIGN.md](DESIGN.md) for the full architecture, repository layout, TOML/CSV table schemas, C++23 idioms, and implementation milestones (M0–M4).
 
 ```text
 data/*.{toml,csv} ──(Python3 codegen)──► build/gen/*.hpp (constexpr C++23 tables)
@@ -156,8 +215,11 @@ data/*.{toml,csv} ──(Python3 codegen)──► build/gen/*.hpp (constexpr C+
    ─► ELF64 | Mach-O64 | PE/COFF64
 ```
 
+See [DESIGN.md](DESIGN.md) for details.
+
 ---
 
 ## License
 
-`asmwise` is free software licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.
+`asmwise` is free software licensed under the **GNU General Public License v3.0**. See
+[LICENSE](LICENSE) for details.

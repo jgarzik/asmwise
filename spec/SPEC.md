@@ -1,7 +1,7 @@
 # The `asmwise` Language Specification
 
 **Version:** 1.0.0  
-**Status:** Authoritative Single Source of Truth (CI-Verified)  
+**Status:** Draft. Describes the language and the checks as implemented in `asmwise` 0.5. CI verifies that the generated tables, rule IDs and test mappings stay in sync with the code; it does not prove that the checks are complete. Known gaps are listed in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md).  
 **Companion Machine-Readable Artifacts:**
 - Lexical & operator table: [`spec/lexical.toml`](lexical.toml) → codegen `build/gen/token_table.hpp`
 - Formal concrete grammar: [`spec/grammar.peg`](grammar.peg) → verified by `tools/check_grammar.py`
@@ -18,6 +18,7 @@ Every normative requirement in this specification is anchored by a unique rule i
 - Every anchor `r[aw.*]` MUST be mapped in `spec/conformance.toml` to executable tests in `tests/`.
 - All tables bounded by `<!-- BEGIN GENERATED: ... -->` markers are mechanically synchronized from `spec/lexical.toml` and `data/` by `tools/check_spec.py --check` in CI.
 - Unless a construct is explicitly wrapped in `unchecked(...)` or `raw_asm { ... }`, all static verification passes defined in Section 9 are mandatory.
+- Section 9 states what each check models. A program that passes every check can still be wrong: each check covers the situations it describes and no more. Where the implementation is known to be weaker than a rule, the section says so and [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md) has the details.
 
 ---
 
@@ -247,7 +248,7 @@ Table-driven semantic pseudo-instructions (`zero`, `zero.noflags`, `br.zero`, `b
 
 ## 9. Formal Static Verification Semantics (Phases 1–6)
 
-All verifiers operate over the function's explicit Control-Flow Graph $G = (B, E, b_{\text{entry}})$ via monotonic forward dataflow to fixpoint:
+All verifiers check one function at a time, trusting `extern fn` contracts as declared, and operate over the function's explicit Control-Flow Graph $G = (B, E, b_{\text{entry}})$ via monotonic forward dataflow to fixpoint:
 
 $$\text{In}[b] = \bigsqcup_{p \in \text{pred}(b)} \text{Out}[p], \qquad \text{Out}[b] = \llbracket b \rrbracket(\text{In}[b])$$
 
@@ -255,8 +256,23 @@ Diagnostics are emitted only for reachable blocks $b \in \text{Reach}(G, b_{\tex
 
 ### 9.1 Stack Discipline & ABI Preservation (`StackVerifyPass`)
 
-State domain: $S = (\text{depth} \in \mathbb{Z},\ \text{conflict} \in \mathbb{B},\ \text{dynamic} \in \mathbb{B},\ \text{saved} \subseteq \mathcal{U},\ \text{mod\_saved} \subseteq \mathcal{U},\ \text{clob\_cs} \subseteq \mathcal{U})$.  
-Join: $\text{conflict}' = \text{conflict}_1 \lor \text{conflict}_2 \lor (\neg \text{dyn} \land d_1 \neq d_2)$, $\text{saved}' = \text{saved}_1 \cap \text{saved}_2$, $\text{mod\_saved}' = \text{mod\_saved}_1 \cup \text{mod\_saved}_2$, $\text{clob\_cs}' = \text{clob\_cs}_1 \cup \text{clob\_cs}_2$.
+The stack verifier tracks *values*, not register names. Let $\text{CS}(\text{abi}) = \langle c_1, \dots, c_n \rangle$ be the ABI's callee-saved registers (excluding SP) and let the abstract value domain be $V = \{\top\} \cup \{\text{entry}(c_k)\}$, where $\text{entry}(c_k)$ is "the value $c_k$ held on function entry" and $\top$ is unknown.
+
+State domain: $S = (\text{depth} \in \mathbb{Z},\ \text{conflict} \in \mathbb{B},\ \text{dynamic} \in \mathbb{B},\ \text{fp} \in \mathbb{Z} \cup \{\top\},\ \text{reg}: \text{Reg} \to V,\ \text{slot}: \mathbb{Z} \rightharpoonup V)$.
+
+- $\text{depth}$ is the net SP delta from entry; $\text{fp}$ is the frame pointer's offset from entry SP when it was set from SP (`mov rbp, rsp`, `mov x29, sp`, `lea rbp, [rsp + k]`, `add x29, sp, #k`).
+- $\text{reg}$ covers every GPR and vector register; $\text{slot}$ maps 8-byte stack slots at known offsets from entry SP to the value stored there.
+- Entry: $\text{depth} = 0$, $\text{fp} = \top$, $\text{reg}(c_k) = \text{entry}(c_k)$, all other registers $\top$, no slots.
+- Join: $\text{conflict}' = \text{conflict}_1 \lor \text{conflict}_2 \lor (\neg \text{dyn} \land d_1 \neq d_2)$, $\text{dynamic}' = \text{dyn}_1 \lor \text{dyn}_2$; $\text{fp}$, $\text{reg}$ and $\text{slot}$ keep a value only where both paths agree (otherwise $\top$ / dropped).
+
+Transfer (value-carrying registers are 64-bit GPRs and, on AArch64, the 64-bit `dN` views, since AAPCS64 only preserves the low 64 bits of v8–v15):
+- `push r` stores $\text{reg}(r)$ to $\text{slot}(\text{depth} - 8)$; `pop r` loads $\text{reg}(r) \leftarrow \text{slot}(\text{depth})$. `stp`/`str`/`stur` and `ldp`/`ldr`/`ldur` with SP- or FP-relative addresses (including pre/post-index writeback) store and load the corresponding slots; `mov r64, [m]` / `mov [m], r64` do the same on x86-64.
+- `mov`/`fmov` between value-carrying registers copies the value; `xchg` swaps.
+- Any other write or clobber of a register (including the caller-saved set at a `call`) sets it to $\top$. Any other write to stack memory at a known address drops the overlapping slots.
+- Slots below $\text{depth} - \text{abi.red\_zone}$ are dropped (released stack is not preserved); at a `call`, slots below SP and the callee's shadow space are dropped.
+- `mov rsp, rbp`, `lea rsp, [rbp + k]`, `leave`, `mov sp, x29` and `add|sub sp, x29, #k` recover a known $\text{depth}$ from $\text{fp}$. `sub`/`and` of SP by an amount unknown statically sets $\text{dynamic}$; any other unrecognized SP write also discards all slots.
+
+A function **exit** is a `FlowKind::Ret` instruction or a direct jump (conditional or not) to a label that is not a block of the current function (a tail call).
 
 r[aw.stack.merge_depth]
 At every reachable CFG merge block where $\text{dynamic} = \text{false}$, all incoming paths MUST agree on net stack pointer delta (`E0401` if $\text{conflict} = \text{true}$).
@@ -265,13 +281,20 @@ r[aw.stack.call_align]
 Immediately before any `FlowKind::Call` instruction (when $\neg\text{dynamic} \land \neg\text{conflict}$), $(\text{entry\_misalign} - \text{depth}) \bmod \text{abi.stack\_align} = 0$ MUST hold (`E0402` otherwise).
 
 r[aw.stack.callee_saved]
-Modifying any ABI callee-saved register $r \in \text{CS}(\text{abi})$ without first saving it (`push r` on x86-64; `stp ..., [sp|x29, ...]` on AArch64) adds $r$ to $\text{clob\_cs}$; modifying $r$ while saved adds $r$ to $\text{mod\_saved}$. Restoring via `pop`/`ldp [sp|x29, ...]`/`leave` clears both sets. At any `FlowKind::Ret` inside a non-handler function, $\text{clob\_cs} \cup \text{mod\_saved} = \emptyset$ MUST hold (`E0403` otherwise).
+At every exit of a non-handler function, $\text{reg}(c_k) = \text{entry}(c_k)$ MUST hold for every $c_k \in \text{CS}(\text{abi})$ (`E0403` otherwise). The diagnostic names each offending register and, when known, whose entry value it holds instead (e.g. restoring `push rbx; push r12` with `pop rbx; pop r12` reports that `rbx` holds the entry value of `r12`). Saving a register somewhere the verifier cannot track (see *Limits* below) is conservatively rejected.
 
 r[aw.stack.exit_depth]
-At any `FlowKind::Ret` instruction (when $\neg\text{dynamic} \land \neg\text{conflict}$), $\text{depth} = 0$ MUST hold (`E0404` otherwise).
+At every exit (when $\neg\text{dynamic} \land \neg\text{conflict}$), $\text{depth} = 0$ MUST hold (`E0404` otherwise).
+
+**Limits of the stack verifier.** These are deliberate trade-offs, not guarantees:
+- Stores through registers other than SP or a tracked frame pointer are assumed not to overwrite save slots (there is no pointer/alias analysis).
+- While $\text{dynamic}$ holds, SP-relative accesses are assumed to target the dynamically allocated area, and `sub`/`and` of SP are assumed to allocate rather than release.
+- Indirect jumps (`jmp rax`, `br x16`) are not treated as exits, so an indirect tail call is not checked.
+- Win64 `xmm6`–`xmm15` are callee-saved, but no 128-bit vector store/load is in the ISA tables yet, so a function that writes them cannot currently be verified.
+- `unchecked(stack)` and `raw_asm` instructions are skipped entirely.
 
 r[aw.stack.frame_locals]
-`local name: Type [align(N)]` declarations are permitted only in functions annotated with `frame(auto)` (`E0406` otherwise). `frame(auto)` emits exact aligned prologue/epilogue and CFI/SEH unwind metadata automatically.
+`local name: Type [align(N)]` declarations are permitted only in functions annotated with `frame(auto)` (`E0406` otherwise). `frame(auto)` emits an aligned prologue/epilogue and CFI/SEH unwind metadata automatically. It saves and restores only the frame pointer (`rbp` on x86-64; `x29` and `x30` on AArch64); any other callee-saved register the body writes must be saved explicitly (for example with `save` / `restore`), and r[aw.stack.callee_saved] checks that it was.
 
 ### 9.2 Custom Execution Contexts (`ContextVerifyPass`)
 
@@ -294,6 +317,8 @@ Reading any register unit $u \in I.\text{reads} \setminus (\text{init} \cup \tex
 r[aw.live.clobber_invalidation]
 Reading any register unit $u \in I.\text{reads} \cap \text{clob}$ (invalidated by a call, `syscall`, or macro `clobbers(...)`) without an intervening write emits `E0501` with multi-span diagnostics naming both the clobber site and the stale read.
 
+*Known gaps:* $\text{ret}(I)$ is every return register of the callee's ABI, whatever the callee's declared return type; a call does not read its argument registers; `ret` does not read the declared return register. See `docs/LIMITATIONS.md`.
+
 ### 9.4 First-Class Per-Bit CPU Flag Verification (`FlagVerifyPass`)
 
 State domain: $F = (\text{defined} \subseteq \text{FlagBits},\ \text{undef} \subseteq \text{FlagBits},\ \text{handles}: \text{Name} \rightharpoonup (\text{FlagBits},\ \text{bool}))$.
@@ -302,12 +327,16 @@ r[aw.flags.handle_clobber]
 An instruction `inst ... -> h` binds CPU flag handle `h` to its defined flag mask. Consuming `h` (e.g., `je h, .lbl`) after any intervening instruction modifies or undefines a flag bit needed by the consumer emits `E0502`.
 
 r[aw.flags.undef_bit]
-Any flag-reading instruction whose required condition bits intersect $\text{undef}$ (or are not in $\text{defined}$) emits `E0503`. Partial-flag instructions (such as x86-64 `inc`/`dec`, which preserve `CF`) keep unaffected bits defined.
+Consuming a flag handle whose required condition bits intersect $\text{undef}$ (or are not in $\text{defined}$) emits `E0503`. Partial-flag instructions (such as x86-64 `inc`/`dec`, which preserve `CF`) keep unaffected bits defined.
+
+*Known gap:* only instructions that name a handle (such as `je h, .lbl`) are checked. A conditional branch or `setcc` that reads the flags without naming a handle is not checked at all.
 
 ### 9.5 Mandatory Result Checking (`ResultVerifyPass`)
 
 r[aw.result.must_check]
 Calling a function annotated `must_check` marks its return register as unchecked unless wrapped in `ignore_result call ...` or paired with `else .err`. Overwriting the unchecked return register, using it as a non-checking operand, or returning without first testing/comparing it emits `E0504`.
+
+*Known gaps:* any `test`/`cmp` of the return register followed by any conditional branch counts as a check on both successors; copies of the return register are not tracked; a later call that overwrites the unchecked register is not reported.
 
 ### 9.6 Linear Resource Ownership (`OwnershipVerifyPass`)
 
@@ -319,10 +348,14 @@ A call returning `owned<T>` marks the ABI return register as owned (if already o
 r[aw.own.use_after_consume]
 Passing an owned value to a `consume<T>` parameter or moving it out marks the source register unit as consumed. Reading any register unit in $\text{consumed}$ before a fresh write emits `E0601`.
 
+*Known gaps:* the zeroing exemption above applies even in functions that do not return `owned<T>`, so zeroing silently drops the obligation; moving into a register that already owns a value is not reported; `lea`/memory aliases are not tracked; untyped calls never consume; only the first call parameter is recognized as `consume<T>`.
+
 ### 9.7 Refinement Verification (`RefinementVerifyPass`)
 
 r[aw.refine.nonnull_branch]
 Calling a function with `fails(rax == 0)` (or `x0 == 0`) without `else .err` / `ignore_result` marks its return register as `maybe_null`. Dereferencing a `maybe_null` register without first refining it via a combined test-and-branch (`cbz`/`cbnz`) or a `test`/`cmp` followed by a conditional branch emits `E0602`.
+
+*Known gaps:* the refinement is applied to both branch successors, including the null path; only the return register is tracked (not copies or index uses).
 
 ### 9.8 Concurrency, Atomics, and Lock-Set Verification (`LockVerifyPass`)
 
@@ -340,6 +373,8 @@ r[aw.conc.lock_balance]
 - Calling a `releases(mu)` function when `mu ∉ must_held` emits `E0605` (unlock of unheld lock).
 - Returning with any lock `lk ∈ may_held` not declared in the enclosing function's `acquires` or `requires_lock` clause emits `E0605` (lock leak, including single-branch leaks).
 - A function annotated `acquires(mu)` MUST satisfy `mu ∈ must_held` on all return paths (`E0605` otherwise).
+
+*Known gaps:* a `requires_lock(mu)` function is not required to still hold `mu` on return; lock balance is checked at `ret` only, not at tail jumps.
 
 ---
 
