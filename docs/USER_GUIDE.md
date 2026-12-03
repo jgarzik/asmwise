@@ -1,6 +1,8 @@
 # `asmwise` User Guide & Language Reference
 
-Complete practical guide for the **`asmwise`** assembler and the `.aw` assembly language targeting **x86-64** and **aarch64** across **Linux (ELF64)**, **macOS (Mach-O64)**, and **Windows (PE/COFF64)**. For the authoritative formal definition, PEG grammar, and normative verifier rules, see [`spec/SPEC.md`](../spec/SPEC.md), [`spec/grammar.peg`](../spec/grammar.peg), and [`spec/lexical.toml`](../spec/lexical.toml).
+Practical guide to the **`asmwise`** assembler and the `.aw` assembly language targeting **x86-64** and **aarch64** across **Linux (ELF64)**, **macOS (Mach-O64)**, and **Windows (PE/COFF64)**. For the formal definition, PEG grammar, and verifier rules, see [`spec/SPEC.md`](../spec/SPEC.md), [`spec/grammar.peg`](../spec/grammar.peg), and [`spec/lexical.toml`](../spec/lexical.toml). For what the static checks do **not** catch, see [`docs/LIMITATIONS.md`](LIMITATIONS.md).
+
+> `asmwise` is an early, experimental project. The static checks catch many common mistakes, but passing them does not prove a program correct.
 
 ---
 
@@ -27,9 +29,9 @@ Complete practical guide for the **`asmwise`** assembler and the `.aw` assembly 
 
 ## 1. Overview & Design Philosophy
 
-`asmwise` preserves 100% programmer control over physical registers, memory traffic, flags, and instruction selection while statically verifying machine-state invariants across every control-flow path:
+You choose every register, memory access, flag use and instruction, as in a traditional assembler. `asmwise` adds types and contracts on top and checks them on every control-flow path through each function. The checks and their known gaps are described in [Section 13](#13-static-verification-suite--escape-hatches) and [`LIMITATIONS.md`](LIMITATIONS.md).
 
-- **Zero-cost abstractions:** Types, register aliases, flag handles, ownership obligations, and lock contracts are verified at assembly time and emit zero runtime instructions.
+- **No runtime cost:** Types, register aliases, flag handles, ownership obligations, and lock contracts exist only at assembly time and emit no instructions.
 - **Predictable machine code:** Default mode emits your exact chosen instructions with no silent rewrites and no hidden register spills. Safe optimizations are strictly opt-in (`-O1` or `optimize` blocks).
 - **Unified modern syntax:** Destination-first **Intel syntax** on x86-64 and destination-first **ARM UAL syntax** on aarch64, wrapped in brace-delimited declarations and structured blocks.
 - **Cross-platform native objects:** Table-driven x86-64 and aarch64 instruction encoders feed LLVM MC to emit linker-ready ELF64, Mach-O64, and PE/COFF64 objects with default-on DWARF v5, Win64/WinARM64 SEH, and Mach-O compact unwind.
@@ -325,7 +327,7 @@ pub fn item_new(val: u64 @ rdi)
 
 ### Function Attributes
 - `abi(<name>)`: calling convention (defaults to target triple's default ABI; incompatible ABI emits `E0400`)
-- `frame(auto | none | manual)`: `frame(auto)` computes aligned `local` offsets, reserves ABI shadow space, emits prologue/epilogue and exact CFI/SEH unwind ops on `return`. Declaring `local` without `frame(auto)` emits `E0406`.
+- `frame(auto | none | manual)`: `frame(auto)` computes aligned `local` offsets, reserves ABI shadow space, emits a prologue/epilogue and CFI/SEH unwind ops on `return`. It saves and restores **only the frame pointer** (`rbp`; on AArch64 `x29` and `x30`). If the body writes any other callee-saved register, save it yourself, for example with `save rbx, r12` after entry and `restore rbx, r12` before each `return`; the stack check (`E0403`) verifies that you did. Declaring `local` without `frame(auto)` emits `E0406`.
 - `fails(<pred>)`: declares failure condition (`fails(rax == 0)`, `fails(rax <s 0)`, `fails(rax == -1)`, `fails(carry)`)
 - `must_check`: requires callers to check the failure condition (`E0504`)
 - `clobbers(...)`: declares extra clobbered registers/flags
@@ -497,19 +499,29 @@ Built-in compile-time reflection values:
 
 ## 13. Static Verification Suite & Escape Hatches
 
-All verifiers run **by default** inside every `fn` and `handler`:
+All verifiers run **by default** inside every `fn` and `handler`. Each one checks a specific model of the machine state, one function at a time; none of them is a proof of correctness. [`LIMITATIONS.md`](LIMITATIONS.md) lists, per verifier, the known gaps.
 
-1. **Stack & ABI Verification (`E0401`–`E0404`):** Consistent stack depth across CFG merge points, 16-byte stack alignment at every `call`, callee-saved register save/restore, and zero net stack depth on `ret`.
-2. **Register Liveness & Clobbers (`E0500`–`E0501`):** Rejects reading uninitialized registers and using caller-saved bindings invalidated by calls or clobbering macros (with multi-span diagnostics pointing to both sites).
-3. **Per-Bit CPU Flag Tracking (`E0502`–`E0503`):**
+1. **Stack & ABI Verification (`E0401`–`E0404`):** Consistent stack depth across CFG merge points, 16-byte stack alignment at every `call`, and zero net stack depth at every exit. Callee-saved registers are checked **by value**: the verifier tracks which register's entry value each register and each known stack slot holds, and at every `ret` or tail jump (a jump to a label outside the function) each callee-saved register must hold its own entry value.
+   ```asm
+   pub fn swapped() abi(sysv64) {
+       push rbx
+       push r12
+       pop rbx      // rbx now holds r12's entry value
+       pop r12
+       ret          // ERROR [E0403]: 'rbx' holds the entry value of 'r12'; ...
+   }
+   ```
+   Saving to another register (`mov rax, rbx` ... `mov rbx, rax`), to `[rsp + k]`, to the Win64 home area, or to the SysV red zone is accepted. So are frame-pointer epilogues (`mov rsp, rbp`, `leave`, `lea rsp, [rbp - k]`, `mov sp, x29`).
+2. **Register Liveness & Clobbers (`E0500`–`E0501`):** Rejects reading uninitialized registers and using caller-saved bindings invalidated by calls or clobbering macros (with multi-span diagnostics pointing to both sites). Call arguments and return values are not yet checked (see `LIMITATIONS.md`).
+3. **Per-Bit CPU Flag Tracking (`E0502`–`E0503`):** Applies to flags bound to a named handle (`-> f`); plain flag reads without a handle are not checked.
    ```asm
    add rax, rbx -> sum_flags
    inc rcx                    // x86-64 `inc` preserves CF!
    jc sum_flags, .carry       // VALID
    je sum_flags, .zero        // ERROR [E0502]: `inc` overwrote ZF!
    ```
-4. **Mandatory Error-Return Checking (`E0504`):** `must_check` calls must be tested + branched, handled with `else .err`, or explicitly bypassed with `ignore_result`.
-5. **Linear Resource Ownership (`E0600`–`E0601`):** `owned<T>` results must be consumed by a `consume<T>` parameter or returned by an `owned<T>` function on every path; use after consume/move is rejected.
+4. **Mandatory Error-Return Checking (`E0504`):** `must_check` calls must be tested + branched, handled with `else .err`, or explicitly bypassed with `ignore_result`. `else .err` is the reliable form: a hand-written `test`/branch is currently accepted on both branch targets.
+5. **Linear Resource Ownership (`E0600`–`E0601`):** `owned<T>` results must be consumed by a `consume<T>` parameter of a typed call or returned by an `owned<T>` function on every path; use after consume/move is rejected. Use typed calls (`call drop(obj)`): untyped calls do not consume.
 6. **Refinement Checking (`E0602`):** Nullable pointers from `fails(rax == 0)` calls cannot be dereferenced until refined non-null.
 7. **Concurrency & Lock Verification (`E0603`–`E0605`):** Enforces atomic instructions/pseudo-ops on `atomic<T>` fields, holding the required mutex for `guarded(mutex)` fields and `requires_lock(mutex)` calls, and rejects double-lock, double-unlock, and leaked locks on return.
 
@@ -585,7 +597,7 @@ readelf --debug-dump=info,decodedline,frames math.o
 | `E0200`–`E0201` | error | type | Undefined symbol/type; duplicate declaration |
 | `E0202`–`E0207` | error | type | Struct overlap/explicit offset error; unknown field; memory width mismatch (`E0204`); invalid static initializer (`E0205`); bitstruct width/overlap (`E0206`); signature mismatch |
 | `E0300`–`E0303` | error | register | Unknown physical reg; alias collision (`E0301`); invalid subreg (`E0302`); no-spill regalloc exhaustion (`E0303`) |
-| `E0400`–`E0406` | error | abi/stack | Incompatible ABI; stack merge mismatch (`E0401`); call misalignment (`E0402`); callee-saved clobber (`E0403`); non-zero exit depth (`E0404`); context contract violation (`E0405`); `local` without `frame(auto)` (`E0406`) |
+| `E0400`–`E0406` | error | abi/stack | Incompatible ABI; stack merge mismatch (`E0401`); call misalignment (`E0402`); callee-saved register not holding its entry value at `ret`/tail jump (`E0403`); non-zero depth at `ret`/tail jump (`E0404`); context contract violation (`E0405`); `local` without `frame(auto)` (`E0406`) |
 | `E0500`–`E0504` | error | liveness/flags | Uninitialized register (`E0500`); use-after-clobber (`E0501`); clobbered CPU flag handle (`E0502`); undefined flag bit read (`E0503`); unchecked `must_check` return (`E0504`) |
 | `E0600`–`E0605` | error | phase6 | Owned resource leak (`E0600`); use-after-consume (`E0601`); unrefined nullable/tag use (`E0602`); non-atomic access to `atomic<T>` (`E0603`); missing lock for `guarded`/`requires_lock` (`E0604`); lock leak/double-lock/double-unlock (`E0605`) |
 | `E0700`–`E0703` | error | encode/obj | Unknown mnemonic/operands (`E0700`); imm/branch out of range (`E0701`); unresolved local label (`E0702`); object write/reloc failure (`E0703`) |

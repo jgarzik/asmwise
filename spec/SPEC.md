@@ -1,7 +1,7 @@
 # The `asmwise` Language Specification
 
 **Version:** 1.0.0  
-**Status:** Authoritative Single Source of Truth (CI-Verified)  
+**Status:** Draft. Describes the language and the checks as implemented in `asmwise` 0.5. CI verifies that the generated tables, rule IDs and test mappings stay in sync with the code; it does not prove that the checks are complete. Known gaps are listed in [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md).  
 **Companion Machine-Readable Artifacts:**
 - Lexical & operator table: [`spec/lexical.toml`](lexical.toml) → codegen `build/gen/token_table.hpp`
 - Formal concrete grammar: [`spec/grammar.peg`](grammar.peg) → verified by `tools/check_grammar.py`
@@ -18,6 +18,7 @@ Every normative requirement in this specification is anchored by a unique rule i
 - Every anchor `r[aw.*]` MUST be mapped in `spec/conformance.toml` to executable tests in `tests/`.
 - All tables bounded by `<!-- BEGIN GENERATED: ... -->` markers are mechanically synchronized from `spec/lexical.toml` and `data/` by `tools/check_spec.py --check` in CI.
 - Unless a construct is explicitly wrapped in `unchecked(...)` or `raw_asm { ... }`, all static verification passes defined in Section 9 are mandatory.
+- Section 9 states what each check models. A program that passes every check can still be wrong: each check covers the situations it describes and no more. Where the implementation is known to be weaker than a rule, the section says so and [`docs/LIMITATIONS.md`](../docs/LIMITATIONS.md) has the details.
 
 ---
 
@@ -247,7 +248,7 @@ Table-driven semantic pseudo-instructions (`zero`, `zero.noflags`, `br.zero`, `b
 
 ## 9. Formal Static Verification Semantics (Phases 1–6)
 
-All verifiers operate over the function's explicit Control-Flow Graph $G = (B, E, b_{\text{entry}})$ via monotonic forward dataflow to fixpoint:
+All verifiers check one function at a time, trusting `extern fn` contracts as declared, and operate over the function's explicit Control-Flow Graph $G = (B, E, b_{\text{entry}})$ via monotonic forward dataflow to fixpoint:
 
 $$\text{In}[b] = \bigsqcup_{p \in \text{pred}(b)} \text{Out}[p], \qquad \text{Out}[b] = \llbracket b \rrbracket(\text{In}[b])$$
 
@@ -293,7 +294,7 @@ At every exit (when $\neg\text{dynamic} \land \neg\text{conflict}$), $\text{dept
 - `unchecked(stack)` and `raw_asm` instructions are skipped entirely.
 
 r[aw.stack.frame_locals]
-`local name: Type [align(N)]` declarations are permitted only in functions annotated with `frame(auto)` (`E0406` otherwise). `frame(auto)` emits exact aligned prologue/epilogue and CFI/SEH unwind metadata automatically.
+`local name: Type [align(N)]` declarations are permitted only in functions annotated with `frame(auto)` (`E0406` otherwise). `frame(auto)` emits an aligned prologue/epilogue and CFI/SEH unwind metadata automatically. It saves and restores only the frame pointer (`rbp` on x86-64; `x29` and `x30` on AArch64); any other callee-saved register the body writes must be saved explicitly (for example with `save` / `restore`), and r[aw.stack.callee_saved] checks that it was.
 
 ### 9.2 Custom Execution Contexts (`ContextVerifyPass`)
 
@@ -316,6 +317,8 @@ Reading any register unit $u \in I.\text{reads} \setminus (\text{init} \cup \tex
 r[aw.live.clobber_invalidation]
 Reading any register unit $u \in I.\text{reads} \cap \text{clob}$ (invalidated by a call, `syscall`, or macro `clobbers(...)`) without an intervening write emits `E0501` with multi-span diagnostics naming both the clobber site and the stale read.
 
+*Known gaps:* $\text{ret}(I)$ is every return register of the callee's ABI, whatever the callee's declared return type; a call does not read its argument registers; `ret` does not read the declared return register. See `docs/LIMITATIONS.md`.
+
 ### 9.4 First-Class Per-Bit CPU Flag Verification (`FlagVerifyPass`)
 
 State domain: $F = (\text{defined} \subseteq \text{FlagBits},\ \text{undef} \subseteq \text{FlagBits},\ \text{handles}: \text{Name} \rightharpoonup (\text{FlagBits},\ \text{bool}))$.
@@ -324,12 +327,16 @@ r[aw.flags.handle_clobber]
 An instruction `inst ... -> h` binds CPU flag handle `h` to its defined flag mask. Consuming `h` (e.g., `je h, .lbl`) after any intervening instruction modifies or undefines a flag bit needed by the consumer emits `E0502`.
 
 r[aw.flags.undef_bit]
-Any flag-reading instruction whose required condition bits intersect $\text{undef}$ (or are not in $\text{defined}$) emits `E0503`. Partial-flag instructions (such as x86-64 `inc`/`dec`, which preserve `CF`) keep unaffected bits defined.
+Consuming a flag handle whose required condition bits intersect $\text{undef}$ (or are not in $\text{defined}$) emits `E0503`. Partial-flag instructions (such as x86-64 `inc`/`dec`, which preserve `CF`) keep unaffected bits defined.
+
+*Known gap:* only instructions that name a handle (such as `je h, .lbl`) are checked. A conditional branch or `setcc` that reads the flags without naming a handle is not checked at all.
 
 ### 9.5 Mandatory Result Checking (`ResultVerifyPass`)
 
 r[aw.result.must_check]
 Calling a function annotated `must_check` marks its return register as unchecked unless wrapped in `ignore_result call ...` or paired with `else .err`. Overwriting the unchecked return register, using it as a non-checking operand, or returning without first testing/comparing it emits `E0504`.
+
+*Known gaps:* any `test`/`cmp` of the return register followed by any conditional branch counts as a check on both successors; copies of the return register are not tracked; a later call that overwrites the unchecked register is not reported.
 
 ### 9.6 Linear Resource Ownership (`OwnershipVerifyPass`)
 
@@ -341,10 +348,14 @@ A call returning `owned<T>` marks the ABI return register as owned (if already o
 r[aw.own.use_after_consume]
 Passing an owned value to a `consume<T>` parameter or moving it out marks the source register unit as consumed. Reading any register unit in $\text{consumed}$ before a fresh write emits `E0601`.
 
+*Known gaps:* the zeroing exemption above applies even in functions that do not return `owned<T>`, so zeroing silently drops the obligation; moving into a register that already owns a value is not reported; `lea`/memory aliases are not tracked; untyped calls never consume; only the first call parameter is recognized as `consume<T>`.
+
 ### 9.7 Refinement Verification (`RefinementVerifyPass`)
 
 r[aw.refine.nonnull_branch]
 Calling a function with `fails(rax == 0)` (or `x0 == 0`) without `else .err` / `ignore_result` marks its return register as `maybe_null`. Dereferencing a `maybe_null` register without first refining it via a combined test-and-branch (`cbz`/`cbnz`) or a `test`/`cmp` followed by a conditional branch emits `E0602`.
+
+*Known gaps:* the refinement is applied to both branch successors, including the null path; only the return register is tracked (not copies or index uses).
 
 ### 9.8 Concurrency, Atomics, and Lock-Set Verification (`LockVerifyPass`)
 
@@ -362,6 +373,8 @@ r[aw.conc.lock_balance]
 - Calling a `releases(mu)` function when `mu ∉ must_held` emits `E0605` (unlock of unheld lock).
 - Returning with any lock `lk ∈ may_held` not declared in the enclosing function's `acquires` or `requires_lock` clause emits `E0605` (lock leak, including single-branch leaks).
 - A function annotated `acquires(mu)` MUST satisfy `mu ∈ must_held` on all return paths (`E0605` otherwise).
+
+*Known gaps:* a `requires_lock(mu)` function is not required to still hold `mu` on return; lock balance is checked at `ret` only, not at tail jumps.
 
 ---
 
