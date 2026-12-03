@@ -418,6 +418,7 @@ Dialect detect_dialect(std::string_view src) noexcept {
     int arm_score = 0;
     int nasm_score = 0;
     int masm_score = 0;
+    int armasm_score = 0;
 
     auto count_sub = [&](std::string_view needle) {
         int c = 0;
@@ -453,7 +454,15 @@ Dialect detect_dialect(std::string_view src) noexcept {
                    count_sub("EXTRN ") + count_sub("extrn ") + count_sub("TEXTEQU") +
                    count_sub("DUP (") + count_sub("dup (") + count_sub("DUP(") + count_sub("dup(") +
                    count_sub("INCLUDELIB") + count_sub("PUBLIC ") + count_sub("public ")) * 3;
+    armasm_score += (count_sub("AREA ") + count_sub("AREA\t") + count_sub("LEAF_ENTRY") +
+                     count_sub("NESTED_ENTRY") + count_sub("LEAF_END") + count_sub("NESTED_END") +
+                     count_sub("PROLOG_END") + count_sub("EXPORT ") + count_sub("IMPORT ") +
+                     count_sub("DCB ") + count_sub("DCD ") + count_sub("DCQ ") +
+                     count_sub("MEND") + count_sub("LTORG") + count_sub("|.")) * 4;
 
+    if (armasm_score >= 4 && (arm_score > 0 || armasm_score > masm_score)) {
+        return Dialect::ArmAsm64;
+    }
     if (masm_score >= 3 && masm_score >= nasm_score && masm_score > att_score && masm_score > arm_score) {
         return Dialect::MasmX86_64;
     }
@@ -894,6 +903,9 @@ TranslateResult translate_files(std::span<const std::string_view> sources,
                 break;
             case Dialect::MasmX86_64:
                 parser = make_masm_x86_64_parser();
+                break;
+            case Dialect::ArmAsm64:
+                parser = make_armasm64_parser();
                 break;
             default:
                 res.ok = false;

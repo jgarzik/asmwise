@@ -685,3 +685,83 @@ END
     }
     AW_CHECK(found_iv);
 }
+
+AW_TEST(asm2aw, armasm64_windows_roundtrip) {
+    const char* armasm = R"(
+STEP EQU &10
+
+    AREA |.rdata|, DATA, READONLY
+|arm_tbl|
+    DCD &11223344, 2_1010
+    DCB "WIN", 0
+
+    AREA |.bss|, DATA, NOINIT
+arm_buf SPACE 32
+
+    AREA |.text|, CODE, READONLY
+    EXPORT |win_arm_sum|
+    IMPORT win_arm_sink
+
+    MACRO
+$lbl BUMP $reg
+$lbl
+    add $reg, $reg, #STEP
+    MEND
+
+|win_arm_sum| PROC
+    stp fp, lr, [sp, #-16]!
+    mov fp, sp
+    PROLOG_END
+    mov x1, #0
+    cbz x0, %F1
+0
+    add x1, x1, x0
+    subs x0, x0, #1
+    b.ne %B0
+1
+bump_here BUMP x1
+    adrp x2, |arm_tbl|
+    add x2, x2, :lo12:|arm_tbl|
+    ldr w3, [x2]
+    add x0, x1, x3
+    bl win_arm_sink
+    ldp fp, lr, [sp], #16
+    ret
+    ENDP
+
+    LEAF_ENTRY win_arm_leaf
+    add x0, x0, x1
+    ret
+    LEAF_END win_arm_leaf
+
+    END
+)";
+    AW_CHECK_EQ(asm2aw::detect_dialect(armasm), asm2aw::Dialect::ArmAsm64);
+    auto tr = asm2aw::translate(armasm);
+    AW_REQUIRE(tr.ok);
+    AW_CHECK_EQ(tr.stats.functions_emitted, 2u);
+    AW_CHECK_EQ(tr.stats.insts_skipped, 0u);
+    AW_CHECK(tr.aw_source.find("abi(win_arm64)") != std::string::npos);
+    AW_CHECK(tr.aw_source.find("add x1, x1, #16") != std::string::npos);
+
+    std::string err;
+    obj::ObjectFile obj;
+    bool ok = assemble_aw_source_ex<arch::AArch64>(tr.aw_source, gen::ArchKind::AArch64, "windows",
+                                                   gen::AbiKind::win_arm64, obj::ObjectFormat::COFF64,
+                                                   err, &obj);
+    if (!ok) std::fprintf(stderr, "armasm64 asm error:\n%s\n%s\n", err.c_str(), tr.aw_source.c_str());
+    AW_REQUIRE(ok);
+
+    bool found_tbl = false;
+    for (const auto& ds : obj.data_symbols) {
+        if (ds.name == "arm_tbl" && ds.section == ".rodata") {
+            found_tbl = true;
+            AW_REQUIRE(ds.bytes.size() == 12u);
+            AW_CHECK_EQ(ds.bytes[0], 0x44u);
+            AW_CHECK_EQ(ds.bytes[3], 0x11u);
+            AW_CHECK_EQ(ds.bytes[4], 10u);
+            AW_CHECK_EQ(ds.bytes[8], static_cast<uint8_t>('W'));
+        }
+    }
+    AW_CHECK(found_tbl);
+}
