@@ -62,6 +62,8 @@ DRIVER_OBJ := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(DRIVER_SRC))
 
 ASM2AW_SRC := $(wildcard src/asm2aw/main.cpp)
 ASM2AW_OBJ := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(ASM2AW_SRC))
+ASM2AW_LIB_SRCS := $(filter-out src/asm2aw/main.cpp,$(wildcard src/asm2aw/*.cpp))
+ASM2AW_LIB_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(ASM2AW_LIB_SRCS))
 
 UNIT_SRCS := $(wildcard tests/unit/*.cpp)
 UNIT_OBJS := $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.o,$(UNIT_SRCS))
@@ -107,9 +109,9 @@ $(CLI_BIN): $(LIB_OBJS) $(DRIVER_OBJ)
 		ln -sf $(patsubst build/%,%,$@) build/asmwise; \
 	fi
 
-$(ASM2AW_BIN): $(LIB_OBJS) $(ASM2AW_OBJ)
+$(ASM2AW_BIN): $(ASM2AW_LIB_OBJS) $(ASM2AW_OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $^ $(LDFLAGS) -o $@
+	$(CXX) $^ $(SAN_FLAGS) -o $@
 	@mkdir -p build
 	@if [ "$(IS_WINDOWS)" = "1" ]; then \
 		cp -f $@ build/asm2aw$(EXE_EXT); \

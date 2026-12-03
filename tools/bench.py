@@ -264,13 +264,215 @@ def gen_arm64_mixed(out_path: Path, num_funcs: int = 200, blocks_per_fn: int = 2
     out_path.write_text("".join(lines), encoding="utf-8")
 
 
-def build_compiler_corpus(corpus_dir: Path, asm2aw: Path, cxx: str) -> list[tuple[str, Path, str, list[str]]]:
+def gen_nasm_corpus(out_path: Path, num_funcs: int = 300) -> None:
+    """Large synthetic NASM x86-64 benchmark (~25k LOC) exercising macros, default rel, data, and atomics."""
+    lines: list[str] = [
+        "bits 64\n",
+        "default rel\n\n",
+        "%define STEP 8\n",
+        "%macro MIX4 2\n",
+        "%%top:\n",
+        "    add %1, %2\n",
+        "    xor %2, %1\n",
+        "    add %1, STEP\n",
+        "    dec rcx\n",
+        "    jnz %%top\n",
+        "%endmacro\n\n",
+        "section .rodata\n",
+        'banner db "asmwise-nasm-bench", 0\n',
+        "seeds dq 0FFh, $100, 1010b, 77q\n\n",
+        "section .bss\n",
+        "scratch resb 256\n\n",
+        "section .text\n",
+    ]
+    for fi in range(num_funcs):
+        lines.append(f"global nasm_fn_{fi}\n")
+        lines.append(f"nasm_fn_{fi}:\n")
+        lines.append("    push rbp\n")
+        lines.append("    mov rbp, rsp\n")
+        lines.append("    mov rax, rdi\n")
+        lines.append("    mov rdx, rsi\n")
+        lines.append("    mov rcx, 4\n")
+        lines.append("    MIX4 rax, rdx\n")
+        for bi in range(12):
+            lines.append(f".b{bi}:\n")
+            lines.append("    add rax, rdx\n")
+            lines.append("    xor rdx, r8\n")
+            lines.append("    lea r9, [rel banner]\n")
+            lines.append("    mov r10, qword [seeds + 8]\n")
+            lines.append("    add rax, r10\n")
+            lines.append("    cmp rax, 0\n")
+            nxt = f".b{bi + 1}" if bi + 1 < 12 else ".done"
+            lines.append(f"    je short {nxt}\n")
+        lines.append(".done:\n")
+        lines.append("    lock add dword [scratch], eax\n")
+        lines.append("    pop rbp\n")
+        lines.append("    ret\n\n")
+    out_path.write_text("".join(lines), encoding="utf-8")
+
+
+def gen_masm_corpus(out_path: Path, num_funcs: int = 300) -> None:
+    """Large synthetic MASM/ML64 Windows x86-64 benchmark (~25k LOC) with SEH, @@/@F/@B, and DUP data."""
+    lines: list[str] = [
+        "SCALE EQU 16\n\n",
+        "_RDATA SEGMENT READONLY 'CONST'\n",
+        "ALIGN 16\n",
+        "masm_iv:\n",
+        "    dd 6A09E667H, 0BB67AE85H, 4 dup (4)\n",
+        "_RDATA ENDS\n\n",
+        ".DATA?\n",
+        "masm_buf BYTE 128 DUP (?)\n\n",
+        "_TEXT SEGMENT ALIGN(16) 'CODE'\n",
+    ]
+    for fi in range(num_funcs):
+        lines.append(f"PUBLIC masm_fn_{fi}\n")
+        lines.append(f"masm_fn_{fi} PROC FRAME\n")
+        lines.append("    push rbp\n")
+        lines.append("    .PUSHREG rbp\n")
+        lines.append("    mov rbp, rsp\n")
+        lines.append("    .SETFRAME rbp, 0\n")
+        lines.append("    .ENDPROLOG\n")
+        lines.append("    mov rax, rcx\n")
+        lines.append("    mov r8, rdx\n")
+        lines.append("    test rcx, rcx\n")
+        lines.append("    jz SHORT @F\n")
+        lines.append("@@:\n")
+        for bi in range(10):
+            lines.append(f"lbl_{bi}:\n")
+            lines.append("    add rax, SCALE\n")
+            lines.append("    xor rax, r8\n")
+            lines.append("    mov r9d, DWORD PTR [masm_iv]\n")
+            lines.append("    add eax, r9d\n")
+            lines.append("    lea r10, masm_buf\n")
+            lines.append("    add r8, 1\n")
+        lines.append("    dec rcx\n")
+        lines.append("    jnz @B\n")
+        lines.append("@@:\n")
+        lines.append("    pop rbp\n")
+        lines.append("    ret\n")
+        lines.append(f"masm_fn_{fi} ENDP\n\n")
+    lines.append("_TEXT ENDS\nEND\n")
+    out_path.write_text("".join(lines), encoding="utf-8")
+
+
+def gen_darwin_arm64_corpus(out_path: Path, num_funcs: int = 300) -> None:
+    """Large synthetic macOS Mach-O AArch64 benchmark (~25k LOC) with @PAGE/@PAGEOFF and apple_arm64."""
+    lines: list[str] = [
+        "    .section __DATA,__data\n",
+        "_mac_tbl:\n",
+        "    .quad 0x1122334455667788, 42, 99, 123\n\n",
+        "    .section __TEXT,__text,regular,pure_instructions\n",
+        "    .build_version macos, 14, 0\n",
+    ]
+    for fi in range(num_funcs):
+        lines.append(f"    .globl _mac_fn_{fi}\n")
+        lines.append(f"_mac_fn_{fi}:\n")
+        lines.append("    stp x29, x30, [sp, #-16]!\n")
+        lines.append("    mov x29, sp\n")
+        lines.append("    adrp x2, _mac_tbl@PAGE\n")
+        lines.append("    add x2, x2, _mac_tbl@PAGEOFF\n")
+        lines.append("    ldr x3, [x2]\n")
+        for bi in range(12):
+            lines.append(f"LBB{fi}_{bi}:\n")
+            lines.append("    add x0, x0, x1\n")
+            lines.append("    eor x1, x1, x3\n")
+            lines.append("    add x0, x0, #7\n")
+            lines.append("    subs x1, x1, #1\n")
+            nxt = f"LBB{fi}_{bi + 1}" if bi + 1 < 12 else f"LBB{fi}_done"
+            lines.append(f"    cbz x1, {nxt}\n")
+        lines.append(f"LBB{fi}_done:\n")
+        lines.append("    ldp x29, x30, [sp], #16\n")
+        lines.append("    ret\n\n")
+    lines.append("    .subsections_via_symbols\n")
+    out_path.write_text("".join(lines), encoding="utf-8")
+
+
+def gen_armasm64_corpus(out_path: Path, num_funcs: int = 300) -> None:
+    """Large synthetic Windows MSVC armasm64 benchmark (~25k LOC) with AREA, PROC, %F/%B, and MACRO."""
+    lines: list[str] = [
+        "STEP EQU &10\n\n",
+        "    AREA |.rdata|, DATA, READONLY\n",
+        "|win_arm_tbl|\n",
+        "    DCD &11223344, 2_1010, 42, 99\n\n",
+        "    AREA |.bss|, DATA, NOINIT\n",
+        "win_arm_buf SPACE 64\n\n",
+        "    AREA |.text|, CODE, READONLY\n",
+        "    MACRO\n",
+        "$lbl STEP_ADD $r\n",
+        "$lbl\n",
+        "    add $r, $r, #STEP\n",
+        "    MEND\n\n",
+    ]
+    for fi in range(num_funcs):
+        lines.append(f"    EXPORT |wa_fn_{fi}|\n")
+        lines.append(f"|wa_fn_{fi}| PROC\n")
+        lines.append("    stp fp, lr, [sp, #-16]!\n")
+        lines.append("    mov fp, sp\n")
+        lines.append("    PROLOG_END\n")
+        lines.append("    adrp x2, |win_arm_tbl|\n")
+        lines.append("    add x2, x2, :lo12:|win_arm_tbl|\n")
+        lines.append("    ldr w3, [x2]\n")
+        lines.append("    cbz x0, %F1\n")
+        lines.append("0\n")
+        for bi in range(10):
+            lines.append(f"blk_{bi} STEP_ADD x1\n")
+            lines.append("    eor x1, x1, x3\n")
+            lines.append("    add x1, x1, x0\n")
+            lines.append("    orr x1, x1, #1\n")
+        lines.append("    subs x0, x0, #1\n")
+        lines.append("    b.ne %B0\n")
+        lines.append("1\n")
+        lines.append("    mov x0, x1\n")
+        lines.append("    ldp fp, lr, [sp], #16\n")
+        lines.append("    ret\n")
+        lines.append("    ENDP\n\n")
+    lines.append("    END\n")
+    out_path.write_text("".join(lines), encoding="utf-8")
+
+
+def build_multisyntax_corpus(
+    corpus_dir: Path, asm2aw: Path
+) -> tuple[list[tuple[str, Path, str, list[str]]], list[tuple[str, list[str], Path, list[str]]]]:
+    """Generate and translate large NASM, MASM, Darwin Mach-O, and armasm64 corpora."""
+    ms_dir = corpus_dir / "multisyntax"
+    ms_dir.mkdir(parents=True, exist_ok=True)
+
+    specs = [
+        ("nasm_x86_64", ms_dir / "nasm_x86_64.nasm", gen_nasm_corpus, "x86_64-linux-elf"),
+        ("masm_win64", ms_dir / "masm_win64.asm", gen_masm_corpus, "x86_64-windows"),
+        ("darwin_arm64", ms_dir / "darwin_arm64.s", gen_darwin_arm64_corpus, "aarch64-macos"),
+        ("armasm64_win", ms_dir / "armasm64_win.asm", gen_armasm64_corpus, "aarch64-windows"),
+    ]
+    workloads: list[tuple[str, Path, str, list[str]]] = []
+    asm2aw_jobs: list[tuple[str, list[str], Path, list[str]]] = []
+
+    for tag, src_path, gen_fn, target in specs:
+        gen_fn(src_path)
+        aw_out = ms_dir / f"{tag}.aw"
+        r = subprocess.run(
+            [str(asm2aw), "--dialect", "auto", "--no-comments", "-o", str(aw_out), str(src_path)],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0 and aw_out.exists():
+            workloads.append((tag, aw_out, target, []))
+            asm2aw_jobs.append((tag, ["--dialect", "auto", "--no-comments"], aw_out, [str(src_path)]))
+        else:
+            sys.stderr.write(f"warning: asm2aw failed for {tag}: {r.stderr.strip()}\n")
+
+    return workloads, asm2aw_jobs
+
+
+def build_compiler_corpus(
+    corpus_dir: Path, asm2aw: Path, cxx: str
+) -> tuple[list[tuple[str, Path, str, list[str]]], list[tuple[str, list[str], Path, list[str]]]]:
     """Compile asmwise's own C++ sources to .s (Intel & AT&T) and translate via asm2aw."""
     workloads: list[tuple[str, Path, str, list[str]]] = []
+    asm2aw_jobs: list[tuple[str, list[str], Path, list[str]]] = []
     if not shutil.which(cxx):
-        return workloads
+        return workloads, asm2aw_jobs
     if platform.machine().lower() not in ("x86_64", "amd64"):
-        return workloads
+        return workloads, asm2aw_jobs
 
     comp_dir = corpus_dir / "compiler"
     comp_dir.mkdir(parents=True, exist_ok=True)
@@ -311,17 +513,21 @@ def build_compiler_corpus(corpus_dir: Path, asm2aw: Path, cxx: str) -> list[tupl
         )
         if r.returncode == 0 and aw_out.exists():
             workloads.append((dialect_tag, aw_out, "x86_64-linux-elf", []))
+            asm2aw_jobs.append((dialect_tag, ["--dialect", asm2aw_dialect, "--no-comments"], aw_out, s_files))
         else:
             sys.stderr.write(f"warning: asm2aw failed for {dialect_tag}: {r.stderr.strip()}\n")
 
-    return workloads
+    return workloads, asm2aw_jobs
 
 
-def build_human_corpus(human_dir: Path, corpus_dir: Path, asm2aw: Path) -> list[tuple[str, Path, str, list[str]]]:
-    """Translate any external human-written .s/.S files found under human_dir."""
+def build_human_corpus(
+    human_dir: Path, corpus_dir: Path, asm2aw: Path
+) -> tuple[list[tuple[str, Path, str, list[str]]], list[tuple[str, list[str], Path, list[str]]]]:
+    """Translate any external human-written .s/.S/.asm/.nasm files found under human_dir."""
     workloads: list[tuple[str, Path, str, list[str]]] = []
+    asm2aw_jobs: list[tuple[str, list[str], Path, list[str]]] = []
     if not human_dir.exists():
-        return workloads
+        return workloads, asm2aw_jobs
 
     out_dir = corpus_dir / "human_aw"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -330,37 +536,67 @@ def build_human_corpus(human_dir: Path, corpus_dir: Path, asm2aw: Path) -> list[
         set(
             glob.glob(str(human_dir / "**" / "*x86_64*" / "*.[sS]"), recursive=True)
             + glob.glob(str(human_dir / "**" / "*x86-64*.[sS]"), recursive=True)
+            + glob.glob(str(human_dir / "**" / "*x86_64*elf_gas.S"), recursive=True)
         )
     )
     arm_files = sorted(
-        set(glob.glob(str(human_dir / "**" / "*aarch64*" / "*.[sS]"), recursive=True))
+        set(
+            p
+            for p in (
+                glob.glob(str(human_dir / "**" / "*aarch64*" / "*.[sS]"), recursive=True)
+                + glob.glob(str(human_dir / "**" / "*arm64*elf_gas.S"), recursive=True)
+            )
+            if "macho_gas" not in p
+        )
+    )
+    darwin_arm_files = sorted(
+        set(glob.glob(str(human_dir / "**" / "*arm64*macho_gas.S"), recursive=True))
+    )
+    masm_files = sorted(
+        set(
+            glob.glob(str(human_dir / "**" / "*windows_msvc.asm"), recursive=True)
+            + glob.glob(str(human_dir / "**" / "*x86_64*_masm.asm"), recursive=True)
+        )
+    )
+    armasm_files = sorted(
+        set(glob.glob(str(human_dir / "**" / "*arm64*_armasm.asm"), recursive=True))
+    )
+    nasm_files = sorted(
+        set(
+            glob.glob(str(human_dir / "**" / "*.nasm"), recursive=True)
+            + glob.glob(str(human_dir / "**" / "*.yasm"), recursive=True)
+            + glob.glob(str(human_dir / "**" / "simd" / "x86_64" / "*.asm"), recursive=True)
+            + [
+                p
+                for p in glob.glob(str(human_dir / "isa-l" / "**" / "*.asm"), recursive=True)
+                if "/include/" not in p.replace("\\", "/")
+            ]
+        )
     )
 
-    if x86_files:
-        aw_out = out_dir / "human_x86_64.aw"
+    for tag, dialect_arg, target, files in [
+        ("human_x86_64", "auto", "x86_64-linux-elf", x86_files),
+        ("human_aarch64", "gas-aarch64", "aarch64-linux-elf", arm_files),
+        ("human_darwin_arm64", "gas-aarch64", "aarch64-macos", darwin_arm_files),
+        ("human_masm_win64", "masm", "x86_64-windows", masm_files),
+        ("human_armasm64", "armasm64", "aarch64-windows", armasm_files),
+        ("human_nasm_x64", "nasm", "x86_64-linux-elf", nasm_files),
+    ]:
+        if not files:
+            continue
+        aw_out = out_dir / f"{tag}.aw"
         r = subprocess.run(
-            [str(asm2aw), "--dialect", "auto", "--no-comments", "-o", str(aw_out), *x86_files],
+            [str(asm2aw), "--dialect", dialect_arg, "--no-comments", "-o", str(aw_out), *files],
             capture_output=True,
             text=True,
         )
         if r.returncode == 0 and aw_out.exists():
-            workloads.append(("human_x86_64", aw_out, "x86_64-linux-elf", []))
+            workloads.append((tag, aw_out, target, []))
+            asm2aw_jobs.append((tag, ["--dialect", dialect_arg, "--no-comments"], aw_out, files))
         else:
-            sys.stderr.write(f"warning: asm2aw failed for human_x86_64: {r.stderr.strip()}\n")
+            sys.stderr.write(f"warning: asm2aw failed for {tag}: {r.stderr.strip()}\n")
 
-    if arm_files:
-        aw_out = out_dir / "human_aarch64.aw"
-        r = subprocess.run(
-            [str(asm2aw), "--dialect", "gas-aarch64", "--no-comments", "-o", str(aw_out), *arm_files],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode == 0 and aw_out.exists():
-            workloads.append(("human_aarch64", aw_out, "aarch64-linux-elf", []))
-        else:
-            sys.stderr.write(f"warning: asm2aw failed for human_aarch64: {r.stderr.strip()}\n")
-
-    return workloads
+    return workloads, asm2aw_jobs
 
 
 def detect_time_mode() -> str:
@@ -480,11 +716,22 @@ def main() -> int:
         ("arm64_mixed", p_arm, "aarch64-linux-elf", []),
     ]
 
-    if not args.skip_compiler and asm2aw.exists():
-        workloads.extend(build_compiler_corpus(corpus_dir, asm2aw, args.cxx))
+    asm2aw_jobs: list[tuple[str, list[str], Path, list[str]]] = []
 
     if asm2aw.exists():
-        workloads.extend(build_human_corpus(Path(args.human_dir), corpus_dir, asm2aw))
+        ms_wl, ms_jobs = build_multisyntax_corpus(corpus_dir, asm2aw)
+        workloads.extend(ms_wl)
+        asm2aw_jobs.extend(ms_jobs)
+
+    if not args.skip_compiler and asm2aw.exists():
+        c_wl, c_jobs = build_compiler_corpus(corpus_dir, asm2aw, args.cxx)
+        workloads.extend(c_wl)
+        asm2aw_jobs.extend(c_jobs)
+
+    if asm2aw.exists():
+        h_wl, h_jobs = build_human_corpus(Path(args.human_dir), corpus_dir, asm2aw)
+        workloads.extend(h_wl)
+        asm2aw_jobs.extend(h_jobs)
 
     baseline: dict[str, dict] = {}
     if args.compare:
@@ -550,6 +797,29 @@ def main() -> int:
         )
     else:
         print(f"TOTAL: {total_ms:.1f} ms")
+
+    if asm2aw_jobs:
+        print("\nasm2aw Translation Benchmarks:")
+        print(f"{'Corpus':<20} {'In LOC':>8} {'Med ms':>9} {'Min ms':>9} {'KLOC/s':>9} {'RSS MB':>8}")
+        print("-" * 70)
+        tot_a2a = 0.0
+        for tag, flags, aw_out, src_files in asm2aw_jobs:
+            in_loc = sum(count_lines(Path(p)) for p in src_files)
+            cmd = [str(asm2aw), *flags, "-o", str(aw_out), *src_files]
+            med_ms, min_ms, rss_kb = run_timed(cmd, args.runs)
+            kloc_s = (in_loc / 1000.0) / (med_ms / 1000.0) if med_ms > 0 else 0.0
+            rss_mb = rss_kb / 1024.0
+            tot_a2a += med_ms
+            results[f"asm2aw:{tag}"] = {
+                "in_loc": in_loc,
+                "med_ms": round(med_ms, 2),
+                "min_ms": round(min_ms, 2),
+                "kloc_s": round(kloc_s, 1),
+                "rss_kb": rss_kb,
+            }
+            print(f"{tag:<20} {in_loc:>8} {med_ms:>9.1f} {min_ms:>9.1f} {kloc_s:>9.1f} {rss_mb:>8.1f}")
+        print("-" * 70)
+        print(f"TOTAL asm2aw: {tot_a2a:.1f} ms")
 
     if args.save:
         Path(args.save).parent.mkdir(parents=True, exist_ok=True)

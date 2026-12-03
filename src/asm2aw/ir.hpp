@@ -1,10 +1,15 @@
 #pragma once
 
 #include "abi_tables.hpp"
+#include "core/bits.hpp"
+#include "core/intern.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -15,11 +20,21 @@ enum class Dialect : uint8_t {
     GasAttX86_64,
     GasIntelX86_64,
     GasAArch64,
+    NasmX86_64,
+    MasmX86_64,
+    ArmAsm64,
 };
 
 enum class Arch : uint8_t {
     X86_64 = 0,
     AArch64,
+};
+
+enum class TargetOs : uint8_t {
+    Unknown = 0,
+    Linux,
+    MacOS,
+    Windows,
 };
 
 enum class MemWidth : uint8_t {
@@ -30,74 +45,98 @@ enum class MemWidth : uint8_t {
     Qword = 8,
 };
 
+// Compact, trivially copyable IR operands backed by AsmModule::strings or static ISA literals.
 struct RegOp {
-    std::string name;  // normalized lowercase physical register name
+    std::string_view name{};
 };
 
 struct ImmOp {
     int64_t value = 0;
-    std::string symbol;  // non-empty if symbolic immediate
+    std::string_view symbol{};
     bool has_hash = false;
 };
 
 struct LabelOp {
-    std::string name;    // target label or symbol (raw before sanitization)
+    std::string_view name{};
+    uint32_t num_label = 0;
     bool is_local = false;
     bool is_num_fwd = false;
     bool is_num_bwd = false;
-    uint32_t num_label = 0;
 };
 
 struct MemOp {
-    std::string base;
-    std::string index;
-    uint8_t scale = 1;
+    std::string_view base{};
+    std::string_view index{};
+    std::string_view symbol{};
     int64_t disp = 0;
-    std::string symbol;
-    bool rip_rel = false;
+    int64_t post_imm = 0;
+    uint8_t scale = 1;
     MemWidth width = MemWidth::None;
+    bool rip_rel = false;
     bool pre_index = false;
     bool post_index = false;
-    int64_t post_imm = 0;
 };
 
 struct ShiftOp {
-    std::string kind;  // lsl, lsr, asr
+    std::string_view kind{};  // "lsl", "lsr", "asr"
     int64_t amount = 0;
 };
 
 using AsmOperand = std::variant<RegOp, ImmOp, LabelOp, MemOp, ShiftOp>;
 
 struct AsmInst {
-    std::string mnemonic;
-    std::vector<AsmOperand> ops;
-    std::string raw_line;
+    std::string_view mnemonic{};
+    SmallArray<AsmOperand, 4> ops{};
+    std::string_view raw_line{};
+    std::string_view skip_reason{};
     bool supported = true;
     bool normalized = false;
-    std::string skip_reason;
 };
 
 struct AsmLabel {
-    std::string name;
-    bool is_numeric = false;
+    std::string_view name{};
     uint32_t num_id = 0;
+    bool is_numeric = false;
 };
 
 struct AsmItem {
     std::variant<AsmLabel, AsmInst> kind;
 };
 
+static_assert(std::is_trivially_copyable_v<AsmOperand>);
+static_assert(std::is_trivially_copyable_v<AsmInst>);
+static_assert(std::is_trivially_copyable_v<AsmItem>);
+
 struct AsmFunc {
-    std::string name;
+    std::string_view name{};
     bool is_global = false;
     std::vector<AsmItem> items;
+};
+
+struct AsmDataItem {
+    std::string_view name{};
+    std::string_view section{};  // ".rodata", ".data", ".bss"
+    std::vector<uint8_t> bytes;
+    uint64_t zero_bytes = 0;     // trailing zero fill (or full .bss size when bytes is empty)
+    uint32_t align = 1;
+    bool is_global = false;
+    bool is_mut = false;
+    bool truncated = false;      // true if non-zero data exceeded literal buffer cap (emit { ..zero })
 };
 
 struct AsmModule {
     Arch arch = Arch::X86_64;
     Dialect detected_dialect = Dialect::GasAttX86_64;
+    TargetOs detected_os = TargetOs::Unknown;
+    std::unique_ptr<StringInterner> strings = std::make_unique<StringInterner>();
     std::vector<AsmFunc> functions;
-    std::vector<std::string> data_symbols;
+    std::vector<AsmDataItem> data_items;
+    std::vector<std::string_view> data_symbols;
+
+    [[nodiscard]] std::string_view intern(std::string_view sv) {
+        if (sv.empty()) return {};
+        return strings->view(strings->intern(sv));
+    }
 };
 
 struct TranslateOptions {
@@ -107,11 +146,13 @@ struct TranslateOptions {
     bool preserve_comments = true;
     bool strict = false;
     std::string source_name;
+    std::vector<std::pair<std::string, std::string>> defines;
 };
 
 struct TranslateStats {
     uint64_t lines_read = 0;
     uint64_t functions_emitted = 0;
+    uint64_t data_items_emitted = 0;
     uint64_t labels_emitted = 0;
     uint64_t insts_translated = 0;
     uint64_t insts_normalized = 0;
@@ -130,8 +171,8 @@ struct TranslateResult {
 class DialectParser {
 public:
     virtual ~DialectParser() = default;
-    virtual void parse(std::string_view src, AsmModule& mod, TranslateStats& stats,
-                       std::vector<std::string>& warnings) = 0;
+    virtual void parse(std::string_view src, AsmModule& mod, const TranslateOptions& opts,
+                       TranslateStats& stats, std::vector<std::string>& warnings) = 0;
 };
 
 }  // namespace aw::asm2aw
