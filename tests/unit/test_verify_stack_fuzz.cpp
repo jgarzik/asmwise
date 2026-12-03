@@ -334,12 +334,28 @@ void differential(const ArchSpec& a, uint64_t seed, int iterations) {
     AW_CHECK_EQ(mismatches, 0);
 }
 
+// Programs per architecture. Sanitizer builds run a tenth as many: instrumented g++ code
+// on arm64 runs about 100x slower than clang's (about 5 minutes per architecture for the
+// full count on CI's ubuntu-24.04-arm runners), which exceeded the job's time limit. The
+// seeds are fixed, so sanitizer builds check the first 300 of the programs release builds check.
+#if defined(__SANITIZE_ADDRESS__)
+constexpr int kIterations = 300;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr int kIterations = 300;
+#else
+constexpr int kIterations = 3000;
+#endif
+#else
+constexpr int kIterations = 3000;
+#endif
+
 }  // namespace
 
 AW_TEST(verify_stack_fuzz, differential_vs_emulator_x86_64) {
-    differential<arch::X86_64>(kX86, 0x9E3779B97F4A7C15ull, 3000);
+    differential<arch::X86_64>(kX86, 0x9E3779B97F4A7C15ull, kIterations);
 }
 
 AW_TEST(verify_stack_fuzz, differential_vs_emulator_aarch64) {
-    differential<arch::AArch64>(kA64, 0xD1B54A32D192ED03ull, 3000);
+    differential<arch::AArch64>(kA64, 0xD1B54A32D192ED03ull, kIterations);
 }

@@ -34,9 +34,9 @@ pointer when it is set from SP, so `mov rsp, rbp`, `lea rsp, [rbp - k]`, `leave`
 `mov sp, x29` epilogues work, including after a dynamic `sub rsp, reg`.
 
 A randomized test (`tests/unit/test_verify_stack_fuzz.cpp`) compares the checker with a
-concrete emulator on 6,000 generated programs covering pushes and pops, register pairs,
-moves, swaps, stack-slot loads and stores, SP adjustments and branches. They must agree
-on every program.
+concrete emulator on 6,000 generated programs (600 in sanitizer builds) covering pushes
+and pops, register pairs, moves, swaps, stack-slot loads and stores, SP adjustments and
+branches. They must agree on every program.
 
 **Not modelled / known gaps.**
 
