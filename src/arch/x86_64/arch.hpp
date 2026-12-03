@@ -39,14 +39,15 @@ struct X86_64 {
     [[nodiscard]] static constexpr std::optional<Reg> subreg(Reg r, uint16_t bits) noexcept {
         const auto& info = reg_info(r);
         if (info.bank != gen::x86_64::RegBank::Gpr) return std::nullopt;
-        Reg parent = info.parent;
-        for (const auto& candidate : gen::x86_64::kRegTable) {
-            if (candidate.parent == parent && candidate.bits == bits &&
-                candidate.bank == gen::x86_64::RegBank::Gpr) {
-                return candidate.id;
-            }
+        Reg out = Reg::Invalid;
+        switch (bits) {
+            case 64: out = info.sub64; break;
+            case 32: out = info.sub32; break;
+            case 16: out = info.sub16; break;
+            case 8:  out = info.sub8;  break;
+            default: return std::nullopt;
         }
-        return std::nullopt;
+        return out == Reg::Invalid ? std::nullopt : std::optional<Reg>{out};
     }
 
     [[nodiscard]] static constexpr std::span<const InstDesc> lookup_mnemonic(

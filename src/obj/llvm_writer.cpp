@@ -274,42 +274,56 @@ std::string build_llvm_triple(const ObjectFile& obj) {
 }
 
 // On Mach-O, C/linker-visible symbols are prefixed with `_`.
-std::string mangle_symbol(const ObjectFile& obj, const std::string& name) {
+// Returns StringRef directly for ELF/COFF (zero allocation); uses `scratch` only for Mach-O prefixing.
+llvm::StringRef mangle_symbol_ref(const ObjectFile& obj, const std::string& name,
+                                  std::string& scratch) {
     if (obj.format == ObjectFormat::MachO64 && !name.empty() && name[0] != '_' && name[0] != '.') {
-        return "_" + name;
+        scratch.clear();
+        scratch.reserve(name.size() + 1);
+        scratch.push_back('_');
+        scratch.append(name);
+        return scratch;
     }
     return name;
 }
 
-std::optional<llvm::MCFixupKind> map_aarch64_fixup_kind(RelocType rt,
-                                                        const llvm::MCAsmBackend& mab) {
-    switch (rt) {
-        case RelocType::Arm64_Call26:
-            if (auto k = mab.getFixupKind("R_AARCH64_CALL26")) return k;
-            if (auto k = mab.getFixupKind("ARM64_RELOC_BRANCH26")) return k;
-            if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_BRANCH26")) return k;
+struct AArch64FixupCache {
+    std::optional<llvm::MCFixupKind> call26;
+    std::optional<llvm::MCFixupKind> jump26;
+    std::optional<llvm::MCFixupKind> condbr19;
+    std::optional<llvm::MCFixupKind> adrp21;
+    std::optional<llvm::MCFixupKind> addlo12;
+
+    static AArch64FixupCache build(const llvm::MCAsmBackend& mab, gen::ArchKind arch) {
+        AArch64FixupCache c;
+        if (arch != gen::ArchKind::AArch64) return c;
+        auto pick = [&](std::initializer_list<const char*> names) -> llvm::MCFixupKind {
+            for (const char* n : names) {
+                if (auto k = mab.getFixupKind(n)) return *k;
+            }
             return llvm::FK_Data_4;
-        case RelocType::Arm64_Jump26:
-            if (auto k = mab.getFixupKind("R_AARCH64_JUMP26")) return k;
-            if (auto k = mab.getFixupKind("ARM64_RELOC_BRANCH26")) return k;
-            if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_BRANCH26")) return k;
-            return llvm::FK_Data_4;
-        case RelocType::Arm64_CondBr19:
-            if (auto k = mab.getFixupKind("R_AARCH64_CONDBR19")) return k;
-            return llvm::FK_Data_4;
-        case RelocType::Arm64_Adrp21:
-            if (auto k = mab.getFixupKind("R_AARCH64_ADR_PREL_PG_HI21")) return k;
-            if (auto k = mab.getFixupKind("ARM64_RELOC_PAGE21")) return k;
-            if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_PAGEBASE_REL21")) return k;
-            return llvm::FK_Data_4;
-        case RelocType::Arm64_AddLo12:
-            if (auto k = mab.getFixupKind("R_AARCH64_ADD_ABS_LO12_NC")) return k;
-            if (auto k = mab.getFixupKind("ARM64_RELOC_PAGEOFF12")) return k;
-            if (auto k = mab.getFixupKind("IMAGE_REL_ARM64_PAGEOFFSET_12A")) return k;
-            return llvm::FK_Data_4;
-        default: return std::nullopt;
+        };
+        c.call26 = pick({"R_AARCH64_CALL26", "ARM64_RELOC_BRANCH26", "IMAGE_REL_ARM64_BRANCH26"});
+        c.jump26 = pick({"R_AARCH64_JUMP26", "ARM64_RELOC_BRANCH26", "IMAGE_REL_ARM64_BRANCH26"});
+        c.condbr19 = pick({"R_AARCH64_CONDBR19"});
+        c.adrp21 = pick({"R_AARCH64_ADR_PREL_PG_HI21", "ARM64_RELOC_PAGE21",
+                         "IMAGE_REL_ARM64_PAGEBASE_REL21"});
+        c.addlo12 = pick({"R_AARCH64_ADD_ABS_LO12_NC", "ARM64_RELOC_PAGEOFF12",
+                          "IMAGE_REL_ARM64_PAGEOFFSET_12A"});
+        return c;
     }
-}
+
+    [[nodiscard]] std::optional<llvm::MCFixupKind> lookup(RelocType rt) const noexcept {
+        switch (rt) {
+            case RelocType::Arm64_Call26: return call26;
+            case RelocType::Arm64_Jump26: return jump26;
+            case RelocType::Arm64_CondBr19: return condbr19;
+            case RelocType::Arm64_Adrp21: return adrp21;
+            case RelocType::Arm64_AddLo12: return addlo12;
+            default: return std::nullopt;
+        }
+    }
+};
 
 void emit_raw_bytes(llvm::MCObjectStreamer& streamer, llvm::StringRef data, bool is_code) {
     if (is_code) {
@@ -321,32 +335,21 @@ void emit_raw_bytes(llvm::MCObjectStreamer& streamer, llvm::StringRef data, bool
     }
 }
 
-// Emit a byte chunk with relocations portably across LLVM 18..23+.
-// Byte-replacing relocations (Abs64, Abs32, X86_PC32) use public MCStreamer::emitValue,
-// completely avoiding FK_PCRel_4 (removed in LLVM 21+). In-place AArch64 instruction
-// fixups use ensureHeadroom/addFixup/appendContents on LLVM 21+ and MCDataFragment on LLVM 18-20.
-void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
-                            const llvm::MCAsmBackend& mab, const ObjectFile& obj,
-                            std::span<const uint8_t> bytes,
-                            std::span<const Relocation> relocs, uint64_t base_offset,
-                            bool is_code = false) {
+// Emit a byte chunk with a pre-filtered, offset-sorted slice of relocations in [base_offset, base_offset+size).
+// O(bytes + active_relocs) with zero heap allocations.
+void emit_sorted_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
+                                   const AArch64FixupCache& arm_fixups, const ObjectFile& obj,
+                                   std::span<const uint8_t> bytes,
+                                   std::span<const Relocation* const> active,
+                                   uint64_t base_offset, std::string& sym_scratch,
+                                   bool is_code = false) {
     if (bytes.empty()) return;
-
-    std::vector<const Relocation*> active;
-    for (const auto& r : relocs) {
-        if (r.offset >= base_offset && r.offset < base_offset + bytes.size()) {
-            active.push_back(&r);
-        }
-    }
     if (active.empty()) {
         emit_raw_bytes(streamer,
                        llvm::StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
                        is_code);
         return;
     }
-
-    std::sort(active.begin(), active.end(),
-              [](const Relocation* a, const Relocation* b) { return a->offset < b->offset; });
 
     std::size_t cursor = 0;
     for (const Relocation* rp : active) {
@@ -362,7 +365,8 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
             cursor = local_off;
         }
 
-        llvm::MCSymbol* sym = ctx.getOrCreateSymbol(mangle_symbol(obj, r.symbol));
+        llvm::MCSymbol* sym =
+            ctx.getOrCreateSymbol(mangle_symbol_ref(obj, r.symbol, sym_scratch));
         streamer.visitUsedSymbol(*sym);
         const llvm::MCExpr* expr = llvm::MCSymbolRefExpr::create(sym, ctx);
         int64_t add = r.addend;
@@ -391,11 +395,6 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
             case RelocType::X86_PC32:
                 if (local_off + 4 <= bytes.size()) {
                     if (obj.format == ObjectFormat::MachO64) {
-                        // Mach-O disallows `(undef_sym - here)` subtraction; emit a native
-                        // 4-byte PC-relative fixup directly. `r.addend` uses the ELF/COFF
-                        // convention (-4 for x86-64 RIP = field + 4). LLVM <21's FK_PCRel_4
-                        // Mach-O writer adds +4 internally, whereas LLVM 21+'s FK_Data_4
-                        // (PCRel=true) writes the addend verbatim (so Mach-O needs add + 4).
 #if LLVM_VERSION_MAJOR < 21
                         int64_t macho_add = add;
 #else
@@ -412,9 +411,6 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
                         emit_patched_insn_bytes(streamer, zeros, 4, expr, llvm::FK_Data_4, true);
 #endif
                     } else {
-                        // Emit `(sym + add) - here` (4 bytes): `here` is at the start of the
-                        // 4-byte displacement field, so with `add = -4` (x86-64 RIP = field + 4)
-                        // this produces R_X86_64_PC32 (ELF) / IMAGE_REL_AMD64_REL32 (COFF).
                         llvm::MCSymbol* here = ctx.createTempSymbol("pcrel");
                         streamer.emitLabel(here);
                         if (add != 0) {
@@ -438,7 +434,7 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
                         expr = llvm::MCBinaryExpr::createAdd(
                             expr, llvm::MCConstantExpr::create(add, ctx), ctx);
                     }
-                    auto fk = map_aarch64_fixup_kind(r.type, mab);
+                    auto fk = arm_fixups.lookup(r.type);
                     if (fk.has_value()) {
                         emit_patched_insn_bytes(streamer, bytes.data() + local_off, 4, expr, *fk);
                     } else {
@@ -460,6 +456,27 @@ void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& c
                                        bytes.size() - cursor),
                        is_code);
     }
+}
+
+void emit_bytes_with_relocs(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
+                            const AArch64FixupCache& arm_fixups, const ObjectFile& obj,
+                            std::span<const uint8_t> bytes,
+                            std::span<const Relocation> relocs, uint64_t base_offset,
+                            std::vector<const Relocation*>& scratch_active,
+                            std::string& sym_scratch, bool is_code = false) {
+    if (bytes.empty()) return;
+    scratch_active.clear();
+    for (const auto& r : relocs) {
+        if (r.offset >= base_offset && r.offset < base_offset + bytes.size()) {
+            scratch_active.push_back(&r);
+        }
+    }
+    if (scratch_active.size() > 1) {
+        std::sort(scratch_active.begin(), scratch_active.end(),
+                  [](const Relocation* a, const Relocation* b) { return a->offset < b->offset; });
+    }
+    emit_sorted_bytes_with_relocs(streamer, ctx, arm_fixups, obj, bytes, scratch_active,
+                                  base_offset, sym_scratch, is_code);
 }
 
 // Emit a 4-byte DWARF section-relative offset (relocated on ELF/COFF, section-offset on Mach-O).
@@ -512,15 +529,161 @@ llvm::MCSection* resolve_data_section(CtxT& ctx, const llvm::MCObjectFileInfo& m
     return mofi.getReadOnlySection();
 }
 
-// Emit minimal DWARF v5 .debug_abbrev + .debug_info + .debug_str compilation unit + subprograms.
+// Emit a DWARF v5 .debug_line table directly from exact layout offsets, avoiding per-line
+// MCSymbol / MCDwarfLineAddrFragment creation and relaxation inside LLVM MC.
+llvm::MCSymbol* emit_dwarf5_line(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
+                                 const llvm::MCObjectFileInfo& mofi, const ObjectFile& obj,
+                                 llvm::MCSymbol* text_start) {
+    llvm::MCSection* line_sec = mofi.getDwarfLineSection();
+    if (!line_sec) return nullptr;
+
+    std::size_t total_lines = 0;
+    for (const auto& fn : obj.functions) total_lines += fn.lines.size();
+
+    constexpr int8_t kLineBase = -5;
+    constexpr uint8_t kLineRange = 14;
+    constexpr uint8_t kOpcodeBase = 13;
+    constexpr uint64_t kMaxConstAddPc = (255u - kOpcodeBase) / kLineRange;  // 17
+
+    ByteBuf hdr;
+    hdr.emit_u16_le(5);   // DWARF version 5
+    hdr.emit_u8(8);       // address_size
+    hdr.emit_u8(0);       // segment_selector_size
+    std::size_t hdr_len_pos = hdr.size();
+    hdr.emit_u32_le(0);   // header_length placeholder
+    std::size_t hdr_body_start = hdr.size();
+
+    hdr.emit_u8(1);       // minimum_instruction_length
+    hdr.emit_u8(1);       // maximum_operations_per_instruction
+    hdr.emit_u8(1);       // default_is_stmt
+    hdr.emit_u8(static_cast<uint8_t>(kLineBase));
+    hdr.emit_u8(kLineRange);
+    hdr.emit_u8(kOpcodeBase);
+    static constexpr uint8_t kStdOpLens[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
+    hdr.emit_bytes(kStdOpLens);
+
+    // Directory table: 1 entry (".")
+    hdr.emit_u8(1);  // directory_entry_format_count
+    hdr.emit_uleb128(llvm::dwarf::DW_LNCT_path);
+    hdr.emit_uleb128(llvm::dwarf::DW_FORM_string);
+    hdr.emit_uleb128(1);  // directories_count
+    hdr.emit_cstr(".");
+
+    // File name table: entry 0 = primary file, entries 1..N = obj.source_files (matching 1-based file_id)
+    hdr.emit_u8(2);  // file_name_entry_format_count
+    hdr.emit_uleb128(llvm::dwarf::DW_LNCT_path);
+    hdr.emit_uleb128(llvm::dwarf::DW_FORM_string);
+    hdr.emit_uleb128(llvm::dwarf::DW_LNCT_directory_index);
+    hdr.emit_uleb128(llvm::dwarf::DW_FORM_udata);
+
+    if (obj.source_files.empty()) {
+        hdr.emit_uleb128(2);
+        hdr.emit_cstr("module.aw"); hdr.emit_uleb128(0);
+        hdr.emit_cstr("module.aw"); hdr.emit_uleb128(0);
+    } else {
+        hdr.emit_uleb128(1u + obj.source_files.size());
+        hdr.emit_cstr(obj.source_files[0].path); hdr.emit_uleb128(0);
+        for (const auto& sf : obj.source_files) {
+            hdr.emit_cstr(sf.path);
+            hdr.emit_uleb128(0);
+        }
+    }
+    hdr.patch_u32_le(hdr_len_pos, static_cast<uint32_t>(hdr.size() - hdr_body_start));
+
+    // Encode line number program after DW_LNE_set_address(text_start)
+    ByteBuf prog;
+    if (total_lines > 0) {
+        prog.vec().reserve(total_lines * 3 + 16);
+        uint64_t cur_addr = 0;
+        uint32_t cur_line = 1;
+        uint32_t cur_col = 0;
+        uint32_t cur_file = 1;
+
+        for (const auto& fn : obj.functions) {
+            for (const auto& lr : fn.lines) {
+                if (lr.offset < cur_addr) continue;
+                if (lr.file_id != cur_file) {
+                    prog.emit_u8(llvm::dwarf::DW_LNS_set_file);
+                    prog.emit_uleb128(lr.file_id);
+                    cur_file = lr.file_id;
+                }
+                if (lr.col != cur_col) {
+                    prog.emit_u8(llvm::dwarf::DW_LNS_set_column);
+                    prog.emit_uleb128(lr.col);
+                    cur_col = lr.col;
+                }
+                const uint64_t addr_delta = lr.offset - cur_addr;
+                const int64_t line_delta =
+                    static_cast<int64_t>(lr.line) - static_cast<int64_t>(cur_line);
+
+                if (line_delta >= kLineBase && line_delta < kLineBase + kLineRange) {
+                    const uint64_t adj_line = static_cast<uint64_t>(line_delta - kLineBase);
+                    const uint64_t op = adj_line + kLineRange * addr_delta + kOpcodeBase;
+                    if (op <= 255u) {
+                        prog.emit_u8(static_cast<uint8_t>(op));
+                    } else if (addr_delta >= kMaxConstAddPc &&
+                               adj_line + kLineRange * (addr_delta - kMaxConstAddPc) + kOpcodeBase <= 255u) {
+                        prog.emit_u8(llvm::dwarf::DW_LNS_const_add_pc);
+                        prog.emit_u8(static_cast<uint8_t>(
+                            adj_line + kLineRange * (addr_delta - kMaxConstAddPc) + kOpcodeBase));
+                    } else {
+                        prog.emit_u8(llvm::dwarf::DW_LNS_advance_pc);
+                        prog.emit_uleb128(addr_delta);
+                        prog.emit_u8(static_cast<uint8_t>(adj_line + kOpcodeBase));
+                    }
+                } else {
+                    prog.emit_u8(llvm::dwarf::DW_LNS_advance_line);
+                    prog.emit_sleb128(line_delta);
+                    if (addr_delta > 0) {
+                        prog.emit_u8(llvm::dwarf::DW_LNS_advance_pc);
+                        prog.emit_uleb128(addr_delta);
+                    }
+                    prog.emit_u8(llvm::dwarf::DW_LNS_copy);
+                }
+                cur_addr = lr.offset;
+                cur_line = lr.line;
+            }
+        }
+        if (obj.text_bytes.size() > cur_addr) {
+            prog.emit_u8(llvm::dwarf::DW_LNS_advance_pc);
+            prog.emit_uleb128(obj.text_bytes.size() - cur_addr);
+        }
+        // DW_LNE_end_sequence
+        prog.emit_u8(0);
+        prog.emit_u8(1);
+        prog.emit_u8(llvm::dwarf::DW_LNE_end_sequence);
+    }
+
+    streamer.switchSection(line_sec);
+    llvm::MCSymbol* line_start = ctx.createTempSymbol("dline_start");
+    streamer.emitLabel(line_start);
+
+    const uint32_t set_addr_bytes = (total_lines > 0) ? 11u : 0u;
+    const uint32_t unit_len = static_cast<uint32_t>(hdr.size() + set_addr_bytes + prog.size());
+    streamer.emitInt32(unit_len);
+    streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(hdr.bytes().data()), hdr.size()));
+    if (total_lines > 0) {
+        // Extended opcode DW_LNE_set_address (len=9, op=DW_LNE_set_address, 8-byte text_start)
+        static constexpr uint8_t kSetAddrPrefix[3] = {0, 9, llvm::dwarf::DW_LNE_set_address};
+        streamer.emitBytes(llvm::StringRef(reinterpret_cast<const char*>(kSetAddrPrefix), 3));
+        streamer.emitSymbolValue(text_start, 8);
+        streamer.emitBytes(
+            llvm::StringRef(reinterpret_cast<const char*>(prog.bytes().data()), prog.size()));
+    }
+    return line_start;
+}
+
+// Emit minimal DWARF v5 .debug_abbrev + .debug_info + .debug_str + .debug_line.
 void emit_dwarf5_info(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
                       const llvm::MCObjectFileInfo& mofi, const ObjectFile& obj,
-                      llvm::MCSymbol* text_start, llvm::MCSymbol* text_end) {
+                      llvm::MCSymbol* text_start) {
     llvm::MCSection* abbrev_sec = mofi.getDwarfAbbrevSection();
     llvm::MCSection* info_sec = mofi.getDwarfInfoSection();
     llvm::MCSection* str_sec = mofi.getDwarfStrSection();
-    llvm::MCSection* line_sec = mofi.getDwarfLineSection();
     if (!abbrev_sec || !info_sec || !str_sec) return;
+
+    llvm::MCSymbol* line_sym = emit_dwarf5_line(streamer, ctx, mofi, obj, text_start);
+    llvm::MCSection* line_sec = line_sym ? mofi.getDwarfLineSection() : nullptr;
 
     // 1. .debug_str: producer + main source filename
     constexpr char kProducer[] = "asmwise 1.0.0";
@@ -598,23 +761,17 @@ void emit_dwarf5_info(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
     streamer.emitInt16(llvm::dwarf::DW_LANG_Mips_Assembler);
     emit_dwarf_sec_offset(streamer, ctx, obj, file_sym, kProducerLen);
     streamer.emitSymbolValue(text_start, 8);
-    const llvm::MCExpr* text_size = llvm::MCBinaryExpr::createSub(
-        llvm::MCSymbolRefExpr::create(text_end, ctx),
-        llvm::MCSymbolRefExpr::create(text_start, ctx), ctx);
-    streamer.emitValue(text_size, 8);
+    streamer.emitInt64(obj.text_bytes.size());
     if (line_sec) {
-        if (llvm::MCSymbol* line_sym = streamer.getDwarfLineTableSymbol(0)) {
-            emit_dwarf_sec_offset(streamer, ctx, obj, line_sym, 0);
-        } else {
-            streamer.emitInt32(0);
-        }
+        emit_dwarf_sec_offset(streamer, ctx, obj, line_sym, 0);
     }
 
     // Children: DW_TAG_subprogram for each function
+    std::string sym_scratch;
     for (const auto& fn : obj.functions) {
         streamer.emitULEB128IntValue(2);
         streamer.emitBytes(llvm::StringRef(fn.name.c_str(), fn.name.size() + 1));
-        llvm::MCSymbol* fsym = ctx.getOrCreateSymbol(mangle_symbol(obj, fn.name));
+        llvm::MCSymbol* fsym = ctx.getOrCreateSymbol(mangle_symbol_ref(obj, fn.name, sym_scratch));
         streamer.emitSymbolValue(fsym, 8);
         streamer.emitInt64(fn.size);
     }
@@ -622,9 +779,8 @@ void emit_dwarf5_info(llvm::MCObjectStreamer& streamer, llvm::MCContext& ctx,
     streamer.emitLabel(cu_end);
 }
 
-}  // namespace
-
-Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine& diag) {
+Result<void> emit_object_to_svector(const ObjectFile& obj, llvm::SmallVectorImpl<char>& out_buf,
+                                    DiagEngine& diag) {
     ensure_llvm_targets_initialized();
 
     std::string triple_str = build_llvm_triple(obj);
@@ -653,12 +809,12 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
     ctx.setObjectFileInfo(mofi.get());
     ctx.setDwarfVersion(5);
 
-    llvm::SmallVector<char, 0> out_buf;
+    out_buf.reserve(obj.text_bytes.size() + 4096);
     llvm::raw_svector_ostream os(out_buf);
 
     std::unique_ptr<llvm::MCCodeEmitter> mce(target->createMCCodeEmitter(*mii, ctx));
     std::unique_ptr<llvm::MCAsmBackend> mab(target->createMCAsmBackend(*sti, *mri, mc_opts));
-    const llvm::MCAsmBackend* mab_ptr = mab.get();
+    const AArch64FixupCache arm_fixups = AArch64FixupCache::build(*mab, obj.arch);
     std::unique_ptr<llvm::MCObjectWriter> mow(mab->createObjectWriter(os));
 
     std::unique_ptr<llvm::MCStreamer> streamer_base(create_mc_object_streamer(
@@ -667,20 +823,27 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
 
     init_sections_compat(*streamer, *sti);
 
-    // Register DWARF v5 source files for .debug_line
-    if (obj.emit_debug_unwind) {
-        if (obj.format != ObjectFormat::COFF64) {
-            emit_cfi_sections_compat(*streamer, true, false);
-        }
-        if (obj.source_files.empty()) {
-            ctx.setMCLineTableRootFile(0, ".", "module.aw", std::nullopt, std::nullopt);
-            (void)streamer->emitDwarfFileDirective(1, ".", "module.aw");
-        } else {
-            ctx.setMCLineTableRootFile(0, ".", obj.source_files[0].path, std::nullopt, std::nullopt);
-            for (const auto& sf : obj.source_files) {
-                (void)streamer->emitDwarfFileDirective(sf.id, ".", sf.path);
-            }
-        }
+    // Pre-sort pointers to text relocations ONCE -> O(Lines + Relocs) monotonic cursor scan.
+    std::vector<const Relocation*> sorted_text_relocs;
+    sorted_text_relocs.reserve(obj.text_relocs.size());
+    for (const auto& r : obj.text_relocs) sorted_text_relocs.push_back(&r);
+    if (!std::is_sorted(sorted_text_relocs.begin(), sorted_text_relocs.end(),
+                        [](const Relocation* a, const Relocation* b) {
+                            return a->offset < b->offset;
+                        })) {
+        std::sort(sorted_text_relocs.begin(), sorted_text_relocs.end(),
+                  [](const Relocation* a, const Relocation* b) {
+                      return a->offset < b->offset;
+                  });
+    }
+    std::size_t text_reloc_cursor = 0;
+    std::string sym_scratch;
+    std::vector<uint64_t> splits;
+    std::vector<const Relocation*> data_reloc_scratch;
+
+    // Configure CFI unwind sections (DWARF v5 .debug_line is emitted directly in emit_dwarf5_line).
+    if (obj.emit_debug_unwind && obj.format != ObjectFormat::COFF64) {
+        emit_cfi_sections_compat(*streamer, true, false);
     }
 
     // ---- 1. Emit .text functions + CFI / Win64 SEH + DWARF v5 line directives ----
@@ -696,7 +859,7 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
 
     for (const auto& fn : obj.functions) {
         emit_code_alignment_compat(*streamer, llvm::Align(16), *sti);
-        llvm::MCSymbol* fsym = ctx.getOrCreateSymbol(mangle_symbol(obj, fn.name));
+        llvm::MCSymbol* fsym = ctx.getOrCreateSymbol(mangle_symbol_ref(obj, fn.name, sym_scratch));
         if (fn.is_global) {
             streamer->emitSymbolAttribute(fsym, llvm::MCSA_Global);
         }
@@ -718,22 +881,17 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
             }
         }
 
-        // Partition function bytes at line & CFI checkpoints so line/unwind offsets stay exact!
-        std::vector<uint64_t> splits;
+        // Partition function bytes ONLY at CFI checkpoints (lines are emitted directly to .debug_line).
+        splits.clear();
+        splits.reserve(fn.cfi_ops.size() + 2);
         splits.push_back(0);
         splits.push_back(fn.size);
-        for (const auto& lr : fn.lines) {
-            if (lr.offset >= fn.start_offset && lr.offset <= fn.start_offset + fn.size) {
-                splits.push_back(lr.offset - fn.start_offset);
-            }
-        }
         for (const auto& cf : fn.cfi_ops) {
             if (cf.offset <= fn.size) splits.push_back(cf.offset);
         }
         std::sort(splits.begin(), splits.end());
         splits.erase(std::unique(splits.begin(), splits.end()), splits.end());
 
-        std::size_t line_idx = 0;
         std::size_t cfi_idx = 0;
         bool win_prolog_ended = (use_win_seh && obj.arch == gen::ArchKind::AArch64);
 
@@ -794,20 +952,26 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
         for (std::size_t s = 0; s + 1 < splits.size(); ++s) {
             uint64_t a = splits[s];
             uint64_t b = splits[s + 1];
-            if (obj.emit_debug_unwind) {
-                while (line_idx < fn.lines.size() &&
-                       fn.lines[line_idx].offset == fn.start_offset + a) {
-                    const auto& lr = fn.lines[line_idx];
-                    streamer->emitDwarfLocDirective(lr.file_id, lr.line, lr.col, 0, 0, 0, "");
-                    ++line_idx;
-                }
-            }
             emit_cfi_at(a);
             if (b > a) {
+                uint64_t slice_start = fn.start_offset + a;
+                uint64_t slice_end = fn.start_offset + b;
+                while (text_reloc_cursor < sorted_text_relocs.size() &&
+                       sorted_text_relocs[text_reloc_cursor]->offset < slice_start) {
+                    ++text_reloc_cursor;
+                }
+                std::size_t r_end = text_reloc_cursor;
+                while (r_end < sorted_text_relocs.size() &&
+                       sorted_text_relocs[r_end]->offset < slice_end) {
+                    ++r_end;
+                }
                 std::span<const uint8_t> slice{
-                    obj.text_bytes.data() + fn.start_offset + a, static_cast<std::size_t>(b - a)};
-                emit_bytes_with_relocs(*streamer, ctx, *mab_ptr, obj, slice,
-                                       obj.text_relocs, fn.start_offset + a, /*is_code=*/true);
+                    obj.text_bytes.data() + slice_start, static_cast<std::size_t>(b - a)};
+                std::span<const Relocation* const> active{
+                    sorted_text_relocs.data() + text_reloc_cursor, r_end - text_reloc_cursor};
+                emit_sorted_bytes_with_relocs(*streamer, ctx, arm_fixups, obj, slice, active,
+                                              slice_start, sym_scratch, /*is_code=*/true);
+                text_reloc_cursor = r_end;
             }
         }
         emit_cfi_at(fn.size);
@@ -831,15 +995,12 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
         }
     }
 
-    llvm::MCSymbol* text_end = ctx.createTempSymbol("text_end");
-    streamer->emitLabel(text_end);
-
     // ---- 2. Emit static data symbols (.rodata / .data / .bss / custom) ----
     for (const auto& ds : obj.data_symbols) {
         llvm::MCSection* sec = resolve_data_section(ctx, *mofi, obj, ds.section);
         streamer->switchSection(sec);
         streamer->emitValueToAlignment(llvm::Align(std::max<uint32_t>(1, ds.align)));
-        llvm::MCSymbol* sym = ctx.getOrCreateSymbol(mangle_symbol(obj, ds.name));
+        llvm::MCSymbol* sym = ctx.getOrCreateSymbol(mangle_symbol_ref(obj, ds.name, sym_scratch));
         if (ds.is_global) streamer->emitSymbolAttribute(sym, llvm::MCSA_Global);
         if (obj.format == ObjectFormat::ELF64) {
             streamer->emitSymbolAttribute(sym, llvm::MCSA_ELF_TypeObject);
@@ -848,7 +1009,8 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
         if (ds.section == ".bss" && ds.relocs.empty()) {
             streamer->emitZeros(ds.bytes.size());
         } else {
-            emit_bytes_with_relocs(*streamer, ctx, *mab_ptr, obj, ds.bytes, ds.relocs, 0);
+            emit_bytes_with_relocs(*streamer, ctx, arm_fixups, obj, ds.bytes, ds.relocs, 0,
+                                   data_reloc_scratch, sym_scratch);
         }
         if (obj.format == ObjectFormat::ELF64) {
             streamer->emitELFSize(sym, llvm::MCConstantExpr::create(
@@ -856,21 +1018,32 @@ Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine
         }
     }
 
-    // ---- 3. Emit DWARF v5 .debug_info / .debug_abbrev / .debug_str ----
+    // ---- 3. Emit DWARF v5 .debug_line / .debug_info / .debug_abbrev / .debug_str ----
     if (obj.emit_debug_unwind) {
-        emit_dwarf5_info(*streamer, ctx, *mofi, obj, text_start, text_end);
+        emit_dwarf5_info(*streamer, ctx, *mofi, obj, text_start);
     }
 
     streamer->finish();
+    return {};
+}
 
+}  // namespace
+
+Result<std::vector<uint8_t>> emit_object_bytes(const ObjectFile& obj, DiagEngine& diag) {
+    llvm::SmallVector<char, 0> out_buf;
+    if (auto r = emit_object_to_svector(obj, out_buf, diag); !r.has_value()) {
+        return unexpected(r.error());
+    }
     std::vector<uint8_t> result(out_buf.size());
     std::copy(out_buf.begin(), out_buf.end(), reinterpret_cast<char*>(result.data()));
     return result;
 }
 
 Result<void> write_object_file(const ObjectFile& obj, const std::string& path, DiagEngine& diag) {
-    auto bytes = emit_object_bytes(obj, diag);
-    if (!bytes.has_value()) return unexpected(bytes.error());
+    llvm::SmallVector<char, 0> out_buf;
+    if (auto r = emit_object_to_svector(obj, out_buf, diag); !r.has_value()) {
+        return unexpected(r.error());
+    }
 
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs) {
@@ -878,8 +1051,7 @@ Result<void> write_object_file(const ObjectFile& obj, const std::string& path, D
             gen::diag_id(gen::DiagCode::E0703), SourceSpan{},
             std::format("cannot open output object file '{}' for writing", path)));
     }
-    ofs.write(reinterpret_cast<const char*>(bytes->data()),
-              static_cast<std::streamsize>(bytes->size()));
+    ofs.write(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
     if (!ofs) {
         return unexpected(diag.error(
             gen::diag_id(gen::DiagCode::E0703), SourceSpan{},

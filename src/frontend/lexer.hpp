@@ -25,8 +25,6 @@ private:
     Token lex_number();
     Token lex_string();
     Token lex_char();
-    Token lex_ident_or_kw();
-    Token lex_dot_ident();
     Token make_tok(TokenKind k, uint32_t start, uint32_t len, uint64_t iv = 0) const noexcept;
 
     FileId file_;

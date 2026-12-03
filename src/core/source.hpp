@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <string>
 #include <string_view>
@@ -44,11 +45,17 @@ class SourceFile {
 public:
     SourceFile(std::string path, std::string content)
         : path_(std::move(path)), content_(std::move(content)) {
+        line_starts_.reserve(content_.size() / 32 + 16);
         line_starts_.push_back(0);
-        for (uint32_t i = 0; i < content_.size(); ++i) {
-            if (content_[i] == '\n') {
-                line_starts_.push_back(i + 1);
-            }
+        const char* data = content_.data();
+        const char* cur = data;
+        const char* end = data + content_.size();
+        while (cur < end) {
+            const void* nl = std::memchr(cur, '\n', static_cast<std::size_t>(end - cur));
+            if (!nl) break;
+            const char* p = static_cast<const char*>(nl);
+            line_starts_.push_back(static_cast<uint32_t>((p - data) + 1));
+            cur = p + 1;
         }
     }
 
@@ -57,8 +64,21 @@ public:
 
     [[nodiscard]] LineCol line_col(uint32_t offset) const noexcept {
         if (offset > content_.size()) offset = static_cast<uint32_t>(content_.size());
+        // O(1) fast path for sequential / monotonic source-order queries (e.g., DWARF line emission).
+        uint32_t hint = last_line_idx_;
+        const uint32_t nlines = static_cast<uint32_t>(line_starts_.size());
+        if (hint < nlines && offset >= line_starts_[hint]) {
+            if (hint + 1 == nlines || offset < line_starts_[hint + 1]) {
+                return LineCol{hint + 1, offset - line_starts_[hint] + 1};
+            }
+            if (hint + 2 == nlines || offset < line_starts_[hint + 2]) {
+                last_line_idx_ = hint + 1;
+                return LineCol{hint + 2, offset - line_starts_[hint + 1] + 1};
+            }
+        }
         auto it = std::upper_bound(line_starts_.begin(), line_starts_.end(), offset);
         uint32_t line_idx = static_cast<uint32_t>(std::distance(line_starts_.begin(), it) - 1);
+        last_line_idx_ = line_idx;
         uint32_t col = offset - line_starts_[line_idx] + 1;
         return LineCol{line_idx + 1, col};
     }
@@ -85,6 +105,7 @@ private:
     std::string path_;
     std::string content_;
     std::vector<uint32_t> line_starts_;
+    mutable uint32_t last_line_idx_ = 0;
 };
 
 class SourceManager {

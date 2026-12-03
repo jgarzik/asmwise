@@ -41,14 +41,13 @@ struct AArch64 {
         if (info.bank != gen::aarch64::RegBank::Gpr && info.bank != gen::aarch64::RegBank::Sp) {
             return std::nullopt;
         }
-        Reg parent = info.parent;
-        for (const auto& candidate : gen::aarch64::kRegTable) {
-            if (candidate.parent == parent && candidate.bits == bits &&
-                candidate.bank == info.bank) {
-                return candidate.id;
-            }
+        Reg out = Reg::Invalid;
+        switch (bits) {
+            case 64: out = info.sub64; break;
+            case 32: out = info.sub32; break;
+            default: return std::nullopt;
         }
-        return std::nullopt;
+        return out == Reg::Invalid ? std::nullopt : std::optional<Reg>{out};
     }
 
     [[nodiscard]] static constexpr std::span<const InstDesc> lookup_mnemonic(

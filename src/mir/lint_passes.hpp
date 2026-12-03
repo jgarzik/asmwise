@@ -21,7 +21,8 @@ public:
     void run(MirModule<Arch>& mod, DiagEngine& diag) {
         for (const auto& fn : mod.functions) {
             if (fn.is_extern || fn.blocks.empty()) continue;
-            auto reach = compute_reachable(fn);
+            ensure_effects_cache(fn);
+            const auto& reach = get_reachable(fn);
 
             for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
                 const auto& blk = fn.blocks[bi];
@@ -32,9 +33,11 @@ public:
                     continue;
                 }
 
-                for (const auto& inst : blk.insts) {
+                const auto& insts = blk.insts;
+                for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                    const auto& inst = insts[ii];
                     if (inst.is_raw_asm) continue;
-                    auto eff = inst_effects(inst);
+                    const auto& eff = fn.effect(bi, ii);
 
                     if (eff.lint_partial_reg) {
                         diag.warning(

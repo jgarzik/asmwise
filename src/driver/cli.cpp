@@ -95,7 +95,7 @@ int encode_single_line(std::string_view line) {
     if (!is) return 1;
 
     mir::MirInst<Arch> mi;
-    mi.mnemonic = std::string(is->mnemonic);
+    mi.mnemonic = is->mnemonic;
     mi.span = ast.stmts[stmts[0]].span;
 
     auto eval_simple_int = [&](auto&& self, fe::ExprId eid) -> std::optional<int64_t> {
@@ -110,6 +110,14 @@ int encode_single_line(std::string_view line) {
     };
 
     for (fe::OperandId oid : ast.operand_lists.get(is->operands)) {
+        if (mi.ops.size() >= mir::SmallOps<mir::MirOperand<Arch>, 4>::kCapacity) {
+            diag.error(gen::diag_id(gen::DiagCode::E0700), is->operands.count > 0 ? ast.operands[oid].span : SourceSpan{},
+                       std::format("instruction '{}' has too many operands (max {})",
+                                   mi.mnemonic,
+                                   mir::SmallOps<mir::MirOperand<Arch>, 4>::kCapacity));
+            std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
+            return 1;
+        }
         const auto& op = ast.operands[oid];
         match(
             op.kind,
@@ -117,18 +125,18 @@ int encode_single_line(std::string_view line) {
                 if (auto pr = Arch::parse_reg(r.name)) {
                     mi.ops.push_back(mir::PhysRegOp<Arch>{*pr});
                 } else {
-                    mi.ops.push_back(mir::LabelOp{std::string(r.name), mir::BlockId::invalid()});
+                    mi.ops.push_back(mir::LabelOp{r.name, mir::BlockId::invalid()});
                 }
             },
             [&](const fe::ImmOp& im) {
                 if (auto v = eval_simple_int(eval_simple_int, im.expr)) {
                     mi.ops.push_back(mir::ImmOp{*v, {}});
                 } else if (auto* id = std::get_if<fe::IdentExpr>(&ast.exprs[im.expr].kind)) {
-                    mi.ops.push_back(mir::ImmOp{0, std::string(id->name)});
+                    mi.ops.push_back(mir::ImmOp{0, id->name});
                 }
             },
             [&](const fe::LabelOp& l) {
-                mi.ops.push_back(mir::LabelOp{std::string(l.name), mir::BlockId::invalid()});
+                mi.ops.push_back(mir::LabelOp{l.name, mir::BlockId::invalid()});
             },
             [&](const fe::ShiftOp& sh) {
                 uint8_t k = (sh.kind == "lsr") ? 1 : (sh.kind == "asr" ? 2 : 0);
@@ -184,7 +192,7 @@ int encode_single_line(std::string_view line) {
                             if (!mm.base.has_value()) mm.base = *r;
                             else { mm.index = *r; mm.scale = 1; }
                         } else {
-                            mm.symbol = std::string(id->name);
+                            mm.symbol = id->name;
                         }
                     }
                 };
@@ -283,14 +291,25 @@ int run_cli(int argc, char** argv) {
     DiagEngine diag;
 
     if (opts.check_syntax) {
-        std::ifstream ifs(opts.input_path);
+        std::ifstream ifs(opts.input_path, std::ios::binary | std::ios::ate);
         if (!ifs) {
             std::fprintf(stderr, "error: cannot open '%s'\n", opts.input_path.c_str());
             return 1;
         }
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        FileId fid = sm.add_file(opts.input_path, ss.str());
+        auto sz = ifs.tellg();
+        std::string content;
+        if (sz > 0) {
+            content.resize(static_cast<std::size_t>(sz));
+            ifs.seekg(0, std::ios::beg);
+            ifs.read(content.data(), sz);
+            content.resize(static_cast<std::size_t>(ifs.gcount()));
+        } else if (sz < 0) {
+            ifs.clear();
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            content = std::move(ss).str();
+        }
+        FileId fid = sm.add_file(opts.input_path, std::move(content));
         fe::Lexer lex(sm, fid, diag);
         auto toks = lex.tokenize();
         fe::Parser parser(toks, ast, diag);
@@ -331,6 +350,9 @@ int run_cli(int argc, char** argv) {
             std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
             return 1;
         }
+        // Release AST and HIR memory immediately after MIR lowering to minimize peak RSS!
+        ast = fe::AstContext{};
+        hir = sema::HirModule{};
 
         mir::CfgBuildPass<Arch> cfg_pass;
         mir::NoSpillRegAllocPass<Arch> regalloc_pass;
@@ -375,6 +397,8 @@ int run_cli(int argc, char** argv) {
             std::fprintf(stderr, "%s", diag.render_all(sm).c_str());
             return 1;
         }
+        // Release MIR memory before LLVM MC object emission to lower peak RSS!
+        *mir_mod = mir::MirModule<Arch>{};
 
         if (opts.output_path.empty()) opts.output_path = opts.input_path + ".o";
         auto wres = obj::write_object_file(*obj, opts.output_path, diag);

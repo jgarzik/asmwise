@@ -62,14 +62,29 @@ def generate_lexical(spec_dir: Path, out_dir: Path) -> None:
         "});",
         "",
         "[[nodiscard]] constexpr TokenKind lookup_keyword(std::string_view word) noexcept {",
-        "    std::size_t lo = 0, hi = kKeywords.size();",
-        "    while (lo < hi) {",
-        "        std::size_t mid = lo + (hi - lo) / 2;",
-        "        if (kKeywords[mid].word == word) return kKeywords[mid].kind;",
-        "        if (kKeywords[mid].word < word) lo = mid + 1;",
-        "        else hi = mid;",
+        "    switch (word.size()) {",
+    ])
+
+    by_len: dict[int, list[dict]] = {}
+    for kw in sorted(keywords, key=lambda k: k["text"]):
+        by_len.setdefault(len(kw["text"]), []).append(kw)
+    for length in sorted(by_len):
+        lines.append(f"        case {length}:")
+        by_c0: dict[str, list[dict]] = {}
+        for kw in by_len[length]:
+            by_c0.setdefault(kw["text"][0], []).append(kw)
+        lines.append("            switch (word[0]) {")
+        for c0 in sorted(by_c0):
+            lines.append(f"                case '{c0}':")
+            for kw in by_c0[c0]:
+                lines.append(f'                    if (word == "{cpp_escape(kw["text"])}") return TokenKind::{kw["name"]};')
+            lines.append("                    return TokenKind::Ident;")
+        lines.append("                default: return TokenKind::Ident;")
+        lines.append("            }")
+
+    lines.extend([
+        "        default: return TokenKind::Ident;",
         "    }",
-        "    return TokenKind::Ident;",
         "}",
         "",
         "[[nodiscard]] constexpr bool is_keywords_sorted() noexcept {",

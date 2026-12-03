@@ -33,7 +33,7 @@ TypeId TypeArena::lookup_builtin(std::string_view name) const noexcept {
 }
 
 TypeId TypeArena::lookup_named(std::string_view name) const noexcept {
-    auto it = named_.find(std::string(name));
+    auto it = named_.find(name);
     return it != named_.end() ? it->second : TypeId::invalid();
 }
 

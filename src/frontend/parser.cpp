@@ -47,7 +47,18 @@ bool adjacent(const Token& a, const Token& b) noexcept {
 }  // namespace
 
 Parser::Parser(std::span<const Token> tokens, AstContext& ast, DiagEngine& diag)
-    : tokens_(tokens), ast_(ast), diag_(diag) {}
+    : tokens_(tokens), ast_(ast), diag_(diag) {
+    const std::size_t nt = tokens_.size();
+    if (nt > 64) {
+        ast_.stmts.reserve(ast_.stmts.size() + static_cast<uint32_t>(nt / 5));
+        ast_.operands.reserve(ast_.operands.size() + static_cast<uint32_t>(nt / 3));
+        ast_.exprs.reserve(ast_.exprs.size() + static_cast<uint32_t>(nt / 4));
+        ast_.stmt_lists.reserve(nt / 5);
+        ast_.operand_lists.reserve(nt / 3);
+        stmt_scratch_.reserve(256);
+        op_scratch_.reserve(16);
+    }
+}
 
 bool Parser::expect(TokenKind k, std::string_view what) {
     if (check(k)) {
@@ -612,15 +623,18 @@ ListPool<StmtId>::Slice Parser::parse_block() {
     skip_newlines();
     expect(TokenKind::LBrace, "'{'");
     skip_newlines();
-    std::vector<StmtId> stmts;
+    const std::size_t base = stmt_scratch_.size();
     while (!at_eof() && !check(TokenKind::RBrace)) {
         StmtId s = parse_stmt();
-        if (s.is_valid()) stmts.push_back(s);
+        if (s.is_valid()) stmt_scratch_.push_back(s);
         else sync_to_newline_or_rbrace();
         skip_newlines();
     }
     expect(TokenKind::RBrace, "'}'");
-    return ast_.stmt_lists.add(stmts);
+    auto slice = ast_.stmt_lists.add(
+        std::span<const StmtId>{stmt_scratch_.data() + base, stmt_scratch_.size() - base});
+    stmt_scratch_.resize(base);
+    return slice;
 }
 
 StmtId Parser::parse_stmt() {
@@ -766,14 +780,16 @@ StmtId Parser::parse_call_stmt(bool ignore_res) {
     }
     if (match_tok(TokenKind::LParen)) {
         cs.has_arg_list = true;
-        std::vector<OperandId> args;
+        const std::size_t base = op_scratch_.size();
         while (!at_eof() && !check(TokenKind::RParen)) {
             OperandId op = parse_operand();
-            if (op.is_valid()) args.push_back(op);
+            if (op.is_valid()) op_scratch_.push_back(op);
             if (!match_tok(TokenKind::Comma)) break;
         }
         expect(TokenKind::RParen, "')'");
-        cs.args = ast_.operand_lists.add(args);
+        cs.args = ast_.operand_lists.add(
+            std::span<const OperandId>{op_scratch_.data() + base, op_scratch_.size() - base});
+        op_scratch_.resize(base);
     }
     if (match_tok(TokenKind::Arrow)) {
         if (check(TokenKind::Ident)) cs.result_reg = advance().text;
@@ -927,15 +943,14 @@ StmtId Parser::parse_inst_or_assign_stmt() {
     }
     std::string_view mnemonic{mn_ptr, mn_len};
 
-    // Support `lock add ...` -> `lock_add` or `dmb ish` -> `dmb_ish`? Handle via operands cleanly.
-    std::vector<OperandId> ops;
+    const std::size_t op_base = op_scratch_.size();
     if (!check(TokenKind::Newline) && !check(TokenKind::RBrace) && !check(TokenKind::Arrow) &&
         !at_eof()) {
         // Optional call-style macro invocation `my_macro(a, b)`
         if (match_tok(TokenKind::LParen)) {
             while (!at_eof() && !check(TokenKind::RParen)) {
                 OperandId op = parse_operand();
-                if (op.is_valid()) ops.push_back(op);
+                if (op.is_valid()) op_scratch_.push_back(op);
                 if (!match_tok(TokenKind::Comma)) break;
             }
             expect(TokenKind::RParen, "')'");
@@ -943,7 +958,7 @@ StmtId Parser::parse_inst_or_assign_stmt() {
             while (!at_eof() && !check(TokenKind::Newline) && !check(TokenKind::RBrace) &&
                    !check(TokenKind::Arrow)) {
                 OperandId op = parse_operand();
-                if (op.is_valid()) ops.push_back(op);
+                if (op.is_valid()) op_scratch_.push_back(op);
                 if (!match_tok(TokenKind::Comma)) break;
             }
         }
@@ -954,10 +969,13 @@ StmtId Parser::parse_inst_or_assign_stmt() {
         if (check(TokenKind::Ident)) flag_out = advance().text;
     }
 
+    auto op_slice = ast_.operand_lists.add(
+        std::span<const OperandId>{op_scratch_.data() + op_base, op_scratch_.size() - op_base});
+    op_scratch_.resize(op_base);
     SourceSpan end = tokens_[pos_ > 0 ? pos_ - 1 : 0].span;
     return ast_.stmts.emplace(StmtNode{
         SourceSpan::merge(mn_span, end),
-        InstStmt{mnemonic, ast_.operand_lists.add(ops), flag_out, {}},
+        InstStmt{mnemonic, op_slice, flag_out, {}},
     });
 }
 

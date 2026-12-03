@@ -27,16 +27,18 @@ public:
 
 private:
     void verify_handler(const MirFunc<Arch>& fn, DiagEngine& diag) {
-        auto reach = compute_reachable(fn);
+        ensure_effects_cache(fn);
+        const auto& reach = get_reachable(fn);
         bool has_exit = false;
 
         for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
             if (!reach[bi]) continue;
-            for (const auto& inst : fn.blocks[bi].insts) {
+            const auto& insts = fn.blocks[bi].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                const auto& inst = insts[ii];
                 if (inst.is_raw_asm) continue;
-                auto eff = inst_effects(inst);
+                const auto& eff = fn.effect(bi, ii);
 
-                // Pinned registers must not be clobbered by calls or overwritten without preservation
                 if (eff.clobbers.intersects(fn.pinned_units)) {
                     diag.error(
                         gen::diag_id(gen::DiagCode::E0405), inst.span,
@@ -44,7 +46,6 @@ private:
                                     fn.name, fn.context_name));
                 }
 
-                // Check permitted exit mechanisms!
                 if (eff.flow == gen::FlowKind::Ret) {
                     has_exit = true;
                     if (!fn.allowed_exits.empty() &&

@@ -239,23 +239,58 @@ def _generate_x86_isa(data_dir: Path, out_dir: Path, rmap: dict[str, int]) -> No
     ]
     for p in pseudos:
         lines.append(f'    {{"{p["name"]}", {p["arity"]}, "{p["lowering"]}"}},')
+    # Build O(1) length + first-char dispatch for lookup_mnemonic and is_pseudo_op
+    mn_ranges: list[tuple[str, int, int]] = []
+    idx = 0
+    while idx < len(rows):
+        mn = rows[idx]["mnemonic"]
+        end = idx + 1
+        while end < len(rows) and rows[end]["mnemonic"] == mn:
+            end += 1
+        mn_ranges.append((mn, idx, end - idx))
+        idx = end
+
     lines += [
         "}};",
         "",
         "[[nodiscard]] constexpr std::span<const InstDesc> lookup_mnemonic(std::string_view m) noexcept {",
-        "    std::size_t lo = 0, hi = kIsaTable.size();",
-        "    while (lo < hi) {",
-        "        std::size_t mid = lo + (hi - lo) / 2;",
-        "        if (kIsaTable[mid].mnemonic < m) lo = mid + 1; else hi = mid;",
+        "    switch (m.size()) {",
+    ]
+    by_len: dict[int, list[tuple[str, int, int]]] = {}
+    for entry in mn_ranges:
+        by_len.setdefault(len(entry[0]), []).append(entry)
+    for length in sorted(by_len):
+        lines.append(f"        case {length}:")
+        by_c0: dict[str, list[tuple[str, int, int]]] = {}
+        for entry in by_len[length]:
+            by_c0.setdefault(entry[0][0], []).append(entry)
+        lines.append("            switch (m[0]) {")
+        for c0 in sorted(by_c0):
+            lines.append(f"                case '{c0}':")
+            for mn, st, cnt in by_c0[c0]:
+                lines.append(f'                    if (m == "{mn}") return std::span<const InstDesc>{{kIsaTable.data() + {st}, {cnt}}};')
+            lines.append("                    return {};")
+        lines.append("                default: return {};")
+        lines.append("            }")
+    lines += [
+        "        default: return {};",
         "    }",
-        "    std::size_t start = lo;",
-        "    while (lo < kIsaTable.size() && kIsaTable[lo].mnemonic == m) ++lo;",
-        "    return std::span<const InstDesc>{kIsaTable.data() + start, lo - start};",
         "}",
         "",
         "[[nodiscard]] constexpr bool is_pseudo_op(std::string_view m) noexcept {",
-        "    for (const auto& p : kPseudoOps) if (p.name == m) return true;",
-        "    return false;",
+        "    switch (m.size()) {",
+    ]
+    p_by_len: dict[int, list[str]] = {}
+    for p in pseudos:
+        p_by_len.setdefault(len(p["name"]), []).append(p["name"])
+    for length in sorted(p_by_len):
+        lines.append(f"        case {length}:")
+        for name in sorted(p_by_len[length]):
+            lines.append(f'            if (m == "{name}") return true;')
+        lines.append("            return false;")
+    lines += [
+        "        default: return false;",
+        "    }",
         "}",
         "",
         "}  // namespace aw::gen::x86_64",
@@ -356,23 +391,57 @@ def _generate_aarch64_isa(data_dir: Path, out_dir: Path, rmap: dict[str, int]) -
     ]
     for p in pseudos:
         lines.append(f'    {{"{p["name"]}", {p["arity"]}, "{p["lowering"]}"}},')
+    mn_ranges_arm: list[tuple[str, int, int]] = []
+    idx = 0
+    while idx < len(rows):
+        mn = rows[idx]["mnemonic"]
+        end = idx + 1
+        while end < len(rows) and rows[end]["mnemonic"] == mn:
+            end += 1
+        mn_ranges_arm.append((mn, idx, end - idx))
+        idx = end
+
     lines += [
         "}};",
         "",
         "[[nodiscard]] constexpr std::span<const InstDesc> lookup_mnemonic(std::string_view m) noexcept {",
-        "    std::size_t lo = 0, hi = kIsaTable.size();",
-        "    while (lo < hi) {",
-        "        std::size_t mid = lo + (hi - lo) / 2;",
-        "        if (kIsaTable[mid].mnemonic < m) lo = mid + 1; else hi = mid;",
+        "    switch (m.size()) {",
+    ]
+    by_len_arm: dict[int, list[tuple[str, int, int]]] = {}
+    for entry in mn_ranges_arm:
+        by_len_arm.setdefault(len(entry[0]), []).append(entry)
+    for length in sorted(by_len_arm):
+        lines.append(f"        case {length}:")
+        by_c0: dict[str, list[tuple[str, int, int]]] = {}
+        for entry in by_len_arm[length]:
+            by_c0.setdefault(entry[0][0], []).append(entry)
+        lines.append("            switch (m[0]) {")
+        for c0 in sorted(by_c0):
+            lines.append(f"                case '{c0}':")
+            for mn, st, cnt in by_c0[c0]:
+                lines.append(f'                    if (m == "{mn}") return std::span<const InstDesc>{{kIsaTable.data() + {st}, {cnt}}};')
+            lines.append("                    return {};")
+        lines.append("                default: return {};")
+        lines.append("            }")
+    lines += [
+        "        default: return {};",
         "    }",
-        "    std::size_t start = lo;",
-        "    while (lo < kIsaTable.size() && kIsaTable[lo].mnemonic == m) ++lo;",
-        "    return std::span<const InstDesc>{kIsaTable.data() + start, lo - start};",
         "}",
         "",
         "[[nodiscard]] constexpr bool is_pseudo_op(std::string_view m) noexcept {",
-        "    for (const auto& p : kPseudoOps) if (p.name == m) return true;",
-        "    return false;",
+        "    switch (m.size()) {",
+    ]
+    p_by_len_arm: dict[int, list[str]] = {}
+    for p in pseudos:
+        p_by_len_arm.setdefault(len(p["name"]), []).append(p["name"])
+    for length in sorted(p_by_len_arm):
+        lines.append(f"        case {length}:")
+        for name in sorted(p_by_len_arm[length]):
+            lines.append(f'            if (m == "{name}") return true;')
+        lines.append("            return false;")
+    lines += [
+        "        default: return false;",
+        "    }",
         "}",
         "",
         "}  // namespace aw::gen::aarch64",

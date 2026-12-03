@@ -133,7 +133,7 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<AArch64>& inst, DiagEngine& 
     }
 
     uint32_t word = matched->base_word;
-    std::vector<EncodedReloc> relocs;
+    SmallArray<EncodedReloc, 2> relocs;
 
     switch (matched->fmt) {
         case EncFmt::SYS_FIXED:
@@ -380,9 +380,10 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<AArch64>& inst, DiagEngine& 
         }
     }
 
-    ByteBuf bb;
-    bb.emit_u32_le(word);
-    return EncodeOutput{std::move(bb.vec()), std::move(relocs)};
+    EncodeOutput out;
+    out.bytes.emit_u32_le(word);
+    out.relocs = relocs;
+    return out;
 }
 
 InstEffects compute_effects(const mir::MirInst<AArch64>& inst) {
@@ -458,7 +459,7 @@ InstEffects compute_effects(const mir::MirInst<AArch64>& inst) {
 
     eff.clobbers |= inst.extra_clobbers;
     eff.flags_undef |= inst.extra_flag_clobbers;
-    if (inst.call_meta.has_value()) {
+    if (inst.call_meta != nullptr) {
         eff.clobbers |= inst.call_meta->clobber_mask;
         eff.flags_undef |= inst.call_meta->clobber_flags;
     }
@@ -466,7 +467,7 @@ InstEffects compute_effects(const mir::MirInst<AArch64>& inst) {
 }
 
 std::string print_inst(const mir::MirInst<AArch64>& inst) {
-    std::string out = inst.mnemonic;
+    std::string out(inst.mnemonic);
     for (std::size_t i = 0; i < inst.ops.size(); ++i) {
         out += (i == 0) ? " " : ", ";
         match(

@@ -394,7 +394,7 @@ void Resolver::resolve_static(const fe::StaticDecl& sd, SourceSpan span, HirModu
     hs.span = span;
 
     materialize_init(sd.init, ty, 0, hs, hir);
-    hir.statics.push_back(std::move(hs));
+    hir.add_static(std::move(hs));
 }
 
 void Resolver::resolve_context(const fe::ContextDecl& cd, SourceSpan span, HirModule& hir) {
@@ -458,11 +458,11 @@ void Resolver::resolve_fn(const fe::FnDecl& fd, SourceSpan span, HirModule& hir)
         MacroExpander expander(ast_, hir, ct, interner_, diag_);
         expander.expand_stmts(ast_.stmt_lists.get(fd.body), hf.body);
     }
-    hir.functions.push_back(std::move(hf));
+    hir.add_fn(std::move(hf));
 }
 
 void Resolver::resolve_handler(const fe::HandlerDecl& hd, SourceSpan span, HirModule& hir) {
-    if (!hir.contexts.contains(std::string(hd.context_name))) {
+    if (!hir.contexts.contains(hd.context_name)) {
         diag_.error(gen::diag_id(gen::DiagCode::E0200), span,
                     std::format("undefined context '{}' for handler '{}'",
                                 hd.context_name, hd.name));

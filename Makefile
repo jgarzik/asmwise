@@ -54,23 +54,27 @@ DATA_FILES := $(wildcard data/*.toml data/*/*.toml data/*/*.csv)
 CODEGEN_SCRIPTS := $(wildcard tools/codegen.py tools/gen_*.py)
 
 # Library & driver sources (auto-discovered as milestones land)
-LIB_SRCS := $(filter-out src/driver/main.cpp,$(wildcard src/*/*.cpp src/*/*/*.cpp))
+LIB_SRCS := $(filter-out src/driver/main.cpp src/asm2aw/main.cpp,$(wildcard src/*/*.cpp src/*/*/*.cpp))
 LIB_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(LIB_SRCS))
 
 DRIVER_SRC := $(wildcard src/driver/main.cpp)
 DRIVER_OBJ := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(DRIVER_SRC))
 
+ASM2AW_SRC := $(wildcard src/asm2aw/main.cpp)
+ASM2AW_OBJ := $(patsubst src/%.cpp,$(OBJ_DIR)/src/%.o,$(ASM2AW_SRC))
+
 UNIT_SRCS := $(wildcard tests/unit/*.cpp)
 UNIT_OBJS := $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.o,$(UNIT_SRCS))
 
-UNIT_BIN := $(BIN_DIR)/asmwise-unit$(EXE_EXT)
-CLI_BIN  := $(BIN_DIR)/asmwise$(EXE_EXT)
+UNIT_BIN   := $(BIN_DIR)/asmwise-unit$(EXE_EXT)
+CLI_BIN    := $(BIN_DIR)/asmwise$(EXE_EXT)
+ASM2AW_BIN := $(BIN_DIR)/asm2aw$(EXE_EXT)
 
-ALL_DEPS := $(LIB_OBJS:.o=.d) $(DRIVER_OBJ:.o=.d) $(UNIT_OBJS:.o=.d)
+ALL_DEPS := $(LIB_OBJS:.o=.d) $(DRIVER_OBJ:.o=.d) $(ASM2AW_OBJ:.o=.d) $(UNIT_OBJS:.o=.d)
 
-.PHONY: all clean codegen test test-unit test-diag test-diff test-e2e test-coverage test-spec heavy-gate
+.PHONY: all clean codegen test test-unit test-diag test-diff test-e2e test-coverage test-spec heavy-gate bench
 
-all: codegen $(UNIT_BIN) $(if $(DRIVER_SRC),$(CLI_BIN),)
+all: codegen $(UNIT_BIN) $(if $(DRIVER_SRC),$(CLI_BIN),) $(if $(ASM2AW_SRC),$(ASM2AW_BIN),)
 
 codegen: $(GEN_STAMP)
 
@@ -101,6 +105,16 @@ $(CLI_BIN): $(LIB_OBJS) $(DRIVER_OBJ)
 		cp -f $@ build/asmwise$(EXE_EXT); \
 	else \
 		ln -sf $(patsubst build/%,%,$@) build/asmwise; \
+	fi
+
+$(ASM2AW_BIN): $(LIB_OBJS) $(ASM2AW_OBJ)
+	@mkdir -p $(dir $@)
+	$(CXX) $^ $(LDFLAGS) -o $@
+	@mkdir -p build
+	@if [ "$(IS_WINDOWS)" = "1" ]; then \
+		cp -f $@ build/asm2aw$(EXE_EXT); \
+	else \
+		ln -sf $(patsubst build/%,%,$@) build/asm2aw; \
 	fi
 
 test-unit: $(UNIT_BIN)
@@ -144,13 +158,16 @@ test-spec: $(if $(DRIVER_SRC),$(CLI_BIN),)
 
 test: test-unit test-diag test-diff test-e2e test-coverage test-spec
 
+bench: $(CLI_BIN) $(ASM2AW_BIN)
+	$(PYTHON) tools/bench.py --bin $(CLI_BIN) --asm2aw $(ASM2AW_BIN) --cxx $(CXX)
+
 JOBS := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 heavy-gate:
-	$(MAKE) -j$(JOBS) CXX=clang++ BUILD=debug SANITIZE=1 test
-	$(MAKE) -j$(JOBS) CXX=clang++ BUILD=release SANITIZE=0 test
-	$(MAKE) -j$(JOBS) CXX=g++ BUILD=debug SANITIZE=1 test
-	$(MAKE) -j$(JOBS) CXX=g++ BUILD=release SANITIZE=0 test
+	$(MAKE) -j$(JOBS) CXX=clang++ BUILD=debug SANITIZE=1 all test
+	$(MAKE) -j$(JOBS) CXX=clang++ BUILD=release SANITIZE=0 all test
+	$(MAKE) -j$(JOBS) CXX=g++ BUILD=debug SANITIZE=1 all test
+	$(MAKE) -j$(JOBS) CXX=g++ BUILD=release SANITIZE=0 all test
 
 clean:
 	rm -rf build

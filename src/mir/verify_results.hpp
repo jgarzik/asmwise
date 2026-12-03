@@ -7,6 +7,7 @@
 #include "mir/mir.hpp"
 
 #include <format>
+#include <string_view>
 
 namespace aw::mir {
 
@@ -19,6 +20,7 @@ public:
         for (const auto& fn : mod.functions) {
             if (fn.is_extern || fn.blocks.empty()) continue;
             if ((fn.unchecked_mask & CHK_RESULTS) != 0) continue;
+            if (!fn.has_must_check) continue;
             verify_func(fn, diag);
         }
     }
@@ -26,28 +28,31 @@ public:
 private:
     enum class CheckPhase : uint8_t { Clean = 0, Unchecked = 1, Tested = 2 };
 
+    // Trivially copyable state (std::string_view callee instead of std::string!).
     struct ResState {
         bool valid = false;
         CheckPhase phase = CheckPhase::Clean;
         SourceSpan call_span{};
-        std::string callee;
+        std::string_view callee{};
         bool operator==(const ResState& o) const noexcept {
             return valid == o.valid && phase == o.phase;
         }
     };
 
     void verify_func(const MirFunc<Arch>& fn, DiagEngine& diag) {
+        ensure_effects_cache(fn);
         const auto& abi = gen::abi_desc(fn.abi);
         auto ret_reg = static_cast<typename Arch::Reg>(abi.int_rets[0]);
-        arch::UnitMask ret_mask = Arch::reg_unit_mask(ret_reg);
+        const arch::UnitMask ret_mask = Arch::reg_unit_mask(ret_reg);
 
         ResState entry;
         entry.valid = true;
         ResState bottom;
 
-        auto transfer_inst = [&](const MirInst<Arch>& inst, ResState& st, bool emit_diags) {
+        auto transfer_inst = [&](std::size_t bi, std::size_t ii, const MirInst<Arch>& inst,
+                                 ResState& st, bool emit_diags) {
             bool skip = inst.is_raw_asm || (inst.unchecked_mask & CHK_RESULTS) != 0;
-            auto eff = inst_effects(inst);
+            const auto& eff = fn.effect(bi, ii);
 
             if (!skip && st.phase != CheckPhase::Clean) {
                 bool is_test_on_ret =
@@ -58,7 +63,7 @@ private:
 
                 if (is_test_on_ret) {
                     if (inst.mnemonic == "cbz" || inst.mnemonic == "cbnz") {
-                        st.phase = CheckPhase::Clean;  // test + branch combined on ARM64!
+                        st.phase = CheckPhase::Clean;
                     } else {
                         st.phase = CheckPhase::Tested;
                     }
@@ -70,7 +75,6 @@ private:
                     return;
                 }
 
-                // Any dereference, write-overwrite, or return while Unchecked is an error!
                 bool uses_mem_base = false;
                 for (const auto& op : inst.ops) {
                     if (auto* m = std::get_if<MemOp<Arch>>(&op)) {
@@ -98,12 +102,11 @@ private:
                         d.help = "test and branch on the return value, use 'call ... else .error', or prefix with 'ignore_result'";
                         diag.emit(std::move(d));
                     }
-                    st.phase = CheckPhase::Clean;  // avoid duplicate cascading diagnostics
+                    st.phase = CheckPhase::Clean;
                 }
             }
 
-            // Establish new must_check obligation on call
-            if (inst.call_meta.has_value() && inst.call_meta->must_check &&
+            if (inst.call_meta != nullptr && inst.call_meta->must_check &&
                 !inst.call_meta->ignore_result) {
                 st.phase = CheckPhase::Unchecked;
                 st.call_span = inst.span;
@@ -113,15 +116,17 @@ private:
 
         auto transfer_block = [&](BlockId bid, const ResState& in_st) -> ResState {
             ResState st = in_st;
-            for (const auto& inst : fn.blocks[bid.raw].insts) transfer_inst(inst, st, false);
+            const auto& insts = fn.blocks[bid.raw].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                transfer_inst(bid.raw, ii, insts[ii], st, false);
+            }
             return st;
         };
 
-        auto join = [](const ResState& a, const ResState& b) -> ResState {
+        auto join = [](const ResState& a, const ResState& b) noexcept -> ResState {
             if (!a.valid) return b;
             if (!b.valid) return a;
             ResState r = a;
-            // Conservative: if unchecked on either branch, remains unchecked.
             if (a.phase == CheckPhase::Unchecked || b.phase == CheckPhase::Unchecked) {
                 r.phase = CheckPhase::Unchecked;
                 if (a.phase != CheckPhase::Unchecked) {
@@ -137,11 +142,14 @@ private:
         };
 
         auto df = solve_forward<Arch>(fn, entry, bottom, transfer_block, join);
-        auto reach = compute_reachable(fn);
+        const auto& reach = get_reachable(fn);
         for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
             if (!reach[bi]) continue;
             ResState st = df.in[bi];
-            for (const auto& inst : fn.blocks[bi].insts) transfer_inst(inst, st, true);
+            const auto& insts = fn.blocks[bi].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                transfer_inst(bi, ii, insts[ii], st, true);
+            }
         }
     }
 };

@@ -83,6 +83,9 @@ private:
     AstContext& ast_;
     DiagEngine& diag_;
     uint32_t pos_ = 0;
+    // Reusable flat scratch stacks (eliminate per-block & per-instruction heap vector allocs!)
+    std::vector<StmtId> stmt_scratch_;
+    std::vector<OperandId> op_scratch_;
 };
 
 }  // namespace aw::fe

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <compare>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <span>
@@ -69,7 +71,12 @@ public:
 
     IdRange<IdType> push_range(std::span<const T> vals) {
         uint32_t start = static_cast<uint32_t>(items_.size());
-        items_.insert(items_.end(), vals.begin(), vals.end());
+        if (!vals.empty()) {
+            if (items_.size() + vals.size() > items_.capacity()) {
+                items_.reserve(std::max(items_.capacity() * 2, items_.size() + vals.size()));
+            }
+            for (const auto& v : vals) items_.push_back(v);
+        }
         return IdRange<IdType>{start, static_cast<uint32_t>(vals.size())};
     }
 
@@ -117,7 +124,12 @@ public:
 
     Slice add(std::span<const Elem> elems) {
         uint32_t s = static_cast<uint32_t>(data_.size());
-        data_.insert(data_.end(), elems.begin(), elems.end());
+        if (!elems.empty()) {
+            if (data_.size() + elems.size() > data_.capacity()) {
+                data_.reserve(std::max(data_.capacity() * 2, data_.size() + elems.size()));
+            }
+            for (const auto& e : elems) data_.push_back(e);
+        }
         return Slice{s, static_cast<uint32_t>(elems.size())};
     }
 
@@ -131,6 +143,7 @@ public:
         return std::span<Elem>{data_.data() + s.start, s.count};
     }
 
+    void reserve(std::size_t n) { data_.reserve(n); }
     void clear() noexcept { data_.clear(); }
 
 private:

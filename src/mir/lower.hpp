@@ -40,6 +40,7 @@ struct LowerState {
     DiagEngine& diag;
     sema::ComptimeEval ct;
 
+    MirModule<Arch>* mod = nullptr;
     MirFunc<Arch>* fn = nullptr;
     BlockId cur_block = BlockId::invalid();
     uint32_t label_counter = 0;
@@ -49,22 +50,21 @@ struct LowerState {
 
     // Lexical scope stack of register bindings
     std::vector<std::vector<RegBinding<Arch>>> reg_scopes;
-    // Flag handles declared in current function (`cmp a, b -> f`)
-    std::unordered_set<std::string> flag_handles;
-    // Active loop break/continue labels
-    std::vector<std::pair<std::string, std::string>> loop_stack;
+    // Active loop break/continue labels (interned string_views)
+    std::vector<std::pair<std::string_view, std::string_view>> loop_stack;
 
-    LowerState(const fe::AstContext& a, sema::HirModule& h, DiagEngine& d)
-        : ast(a), hir(h), diag(d), ct(a, h, d) {}
+    LowerState(const fe::AstContext& a, sema::HirModule& h, DiagEngine& d, MirModule<Arch>* m)
+        : ast(a), hir(h), diag(d), ct(a, h, d), mod(m) {}
 
-    std::string fresh_label(std::string_view prefix) {
-        return std::format(".L{}_{}", prefix, ++label_counter);
+    std::string_view fresh_label(std::string_view prefix) {
+        std::string s = std::format(".L{}_{}", prefix, ++label_counter);
+        return mod->intern_str(s);
     }
 
     MirBlock<Arch>& block() { return fn->blocks[cur_block.raw]; }
 
-    void start_block(std::string lbl, bool cold = false) {
-        BlockId bid = fn->add_block(std::move(lbl), cold);
+    void start_block(std::string_view lbl, bool cold = false) {
+        BlockId bid = fn->add_block(lbl, cold);
         cur_block = bid;
     }
 
@@ -72,7 +72,7 @@ struct LowerState {
         inst.unchecked_mask |= cur_unchecked | fn->unchecked_mask;
         inst.is_raw_asm = inst.is_raw_asm || cur_raw_asm;
         inst.in_optimize = inst.in_optimize || cur_optimize || fn->optimize;
-        block().insts.push_back(std::move(inst));
+        block().insts.push_back(inst);
     }
 
     const RegBinding<Arch>* lookup_reg(std::string_view name) const {
@@ -84,11 +84,11 @@ struct LowerState {
         return nullptr;
     }
 
-    const LocalSlot* lookup_local(std::string_view name) const {
-        for (const auto& l : fn->locals) {
-            if (l.name == name) return &l;
+    uint16_t lookup_local_idx(std::string_view name) const noexcept {
+        for (uint16_t i = 0; i < static_cast<uint16_t>(fn->locals.size()); ++i) {
+            if (fn->locals[i].name == name) return i;
         }
-        return nullptr;
+        return kNoId;
     }
 
     void bind_reg(RegBinding<Arch> b) {
@@ -119,14 +119,14 @@ struct LowerState {
 
     // Resolve an operand (handles named regs, subregs `x.u32`, typed `[obj.field]`, `[local]`, comptime consts)
     std::optional<MirOperand<Arch>> lower_operand(
-        fe::OperandId oid, std::string* out_binding_name = nullptr) {
+        fe::OperandId oid, std::string_view* out_binding_name = nullptr) {
         const auto& on = ast.operands[oid];
         return match(
             on.kind,
             [&](const fe::RegOrSymOp& r) -> std::optional<MirOperand<Arch>> {
                 // 1. Named register binding?
                 if (const auto* rb = lookup_reg(r.name)) {
-                    if (out_binding_name) *out_binding_name = rb->name;
+                    if (out_binding_name) *out_binding_name = mod->intern_str(rb->name);
                     if (rb->is_vreg) {
                         uint16_t bits = 64;
                         if (r.subreg == "u32" || r.subreg == "i32") bits = 32;
@@ -169,14 +169,14 @@ struct LowerState {
                     return MirOperand<Arch>{PhysRegOp<Arch>{*pr}};
                 }
                 // 3. Compile-time constant?
-                if (auto it = hir.consts.find(std::string(r.name)); it != hir.consts.end()) {
+                if (auto it = hir.consts.find(r.name); it != hir.consts.end()) {
                     return MirOperand<Arch>{ImmOp{it->second, {}}};
                 }
                 // 4. Label / external symbol
-                return MirOperand<Arch>{LabelOp{std::string(r.name), BlockId::invalid()}};
+                return MirOperand<Arch>{LabelOp{r.name, BlockId::invalid()}};
             },
             [&](const fe::LabelOp& l) -> std::optional<MirOperand<Arch>> {
-                return MirOperand<Arch>{LabelOp{std::string(l.name), BlockId::invalid()}};
+                return MirOperand<Arch>{LabelOp{l.name, BlockId::invalid()}};
             },
             [&](const fe::ShiftOp& sh) -> std::optional<MirOperand<Arch>> {
                 uint8_t k = (sh.kind == "lsr") ? 1 : (sh.kind == "asr" ? 2 : 0);
@@ -188,13 +188,13 @@ struct LowerState {
                 if (auto* un = std::get_if<fe::UnaryExpr>(&ast.exprs[im.expr].kind);
                     un && un->op == fe::UnaryOp::AddrOf) {
                     if (auto* id = std::get_if<fe::IdentExpr>(&ast.exprs[un->operand].kind)) {
-                        return MirOperand<Arch>{ImmOp{0, std::string(id->name)}};
+                        return MirOperand<Arch>{ImmOp{0, id->name}};
                     }
                 }
                 // Identifier that refers to a static or function symbol
                 if (auto* id = std::get_if<fe::IdentExpr>(&ast.exprs[im.expr].kind)) {
                     if (hir.find_static(id->name) || hir.find_fn(id->name)) {
-                        return MirOperand<Arch>{ImmOp{0, std::string(id->name)}};
+                        return MirOperand<Arch>{ImmOp{0, id->name}};
                     }
                 }
                 auto v = ct.eval_int(im.expr);
@@ -252,32 +252,38 @@ struct LowerState {
                         }
                         total_off += static_cast<int64_t>(fl->offset);
                         field_sz = static_cast<uint8_t>(fl->size);
-                        if (!fl->guarded_by.empty()) mm.field_guard = fl->guarded_by;
-                        if (hir.types.is_atomic(fl->type)) mm.field_is_atomic = true;
+                        if (!fl->guarded_by.empty()) {
+                            mm.field_guard_id = fn->intern_lock(mod->intern_str(fl->guarded_by));
+                        }
+                        if (hir.types.is_atomic(fl->type)) {
+                            mm.field_is_atomic = true;
+                            fn->has_locks_or_atomics = true;
+                        }
                         cur_ty = hir.types.unwrap_atomic(fl->type);
                     }
                     mm.disp = total_off;
                     mm.typed_field_bytes = field_sz;
                     if (mm.width_bytes == 0) mm.width_bytes = field_sz;
-                    return MirOperand<Arch>{std::move(mm)};
+                    return MirOperand<Arch>{mm};
                 }
             }
         }
 
         // Case 2: Stack local variable `[saved_value]`!
         if (auto* id = std::get_if<fe::IdentExpr>(&ast.exprs[m.addr].kind)) {
-            if (const auto* loc = lookup_local(id->name)) {
+            if (uint16_t lidx = lookup_local_idx(id->name); lidx != kNoId) {
+                const auto& loc = fn->locals[lidx];
                 mm.base = Arch::kFramePtr;
-                mm.disp = loc->rbp_offset;
-                mm.local_name = loc->name;
-                mm.typed_field_bytes = static_cast<uint8_t>(loc->size);
-                if (mm.width_bytes == 0) mm.width_bytes = static_cast<uint8_t>(loc->size);
-                return MirOperand<Arch>{std::move(mm)};
+                mm.disp = loc.rbp_offset;
+                mm.local_idx = lidx;
+                mm.typed_field_bytes = static_cast<uint8_t>(loc.size);
+                if (mm.width_bytes == 0) mm.width_bytes = static_cast<uint8_t>(loc.size);
+                return MirOperand<Arch>{mm};
             }
             if (hir.find_static(id->name)) {
                 mm.rip_rel = std::is_same_v<Arch, arch::X86_64>;
-                mm.symbol = std::string(id->name);
-                return MirOperand<Arch>{std::move(mm)};
+                mm.symbol = id->name;
+                return MirOperand<Arch>{mm};
             }
         }
 
@@ -329,12 +335,12 @@ struct LowerState {
                     else { mm.index = *pr; mm.scale = 1; }
                     return;
                 }
-                if (auto it = hir.consts.find(std::string(id->name)); it != hir.consts.end()) {
+                if (auto it = hir.consts.find(id->name); it != hir.consts.end()) {
                     mm.disp += sign * it->second;
                     return;
                 }
                 if (hir.find_static(id->name)) {
-                    mm.symbol = std::string(id->name);
+                    mm.symbol = id->name;
                     return;
                 }
             }
@@ -479,7 +485,7 @@ struct LowerState {
     }
 
     // Emit conditional jump if `cond` is FALSE (for `if`/`while` lowering).
-    void emit_branch_if_false(fe::ExprId cond_id, const std::string& false_lbl, SourceSpan span) {
+    void emit_branch_if_false(fe::ExprId cond_id, std::string_view false_lbl, SourceSpan span) {
         const auto& en = ast.exprs[cond_id];
 
         // Flag-only condition: `if carry { ... }`
@@ -544,7 +550,7 @@ struct LowerState {
                 emit(std::move(cmp));
             }
             // Jump on NEGATED condition!
-            std::string jcc = "jne";
+            std::string_view jcc = "jne";
             switch (bin->op) {
                 case fe::BinaryOp::Eq: jcc = "jne"; break;
                 case fe::BinaryOp::Ne: jcc = "je"; break;
@@ -581,7 +587,7 @@ struct LowerState {
             cmp.ops = {*lhs, *rhs};
             cmp.span = span;
             emit(std::move(cmp));
-            std::string bcc = "b.ne";
+            std::string_view bcc = "b.ne";
             switch (bin->op) {
                 case fe::BinaryOp::Eq: bcc = "b.ne"; break;
                 case fe::BinaryOp::Ne: bcc = "b.eq"; break;
@@ -1042,7 +1048,7 @@ struct LowerState {
         // Emit actual machine call (`call` on x86-64, `bl` on aarch64)
         MirInst<Arch> ci;
         ci.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "call" : "bl";
-        ci.ops = {LabelOp{std::string(cs.callee), BlockId::invalid()}};
+        ci.ops = {LabelOp{cs.callee, BlockId::invalid()}};
         ci.span = span;
 
         CallMeta cm;
@@ -1074,9 +1080,15 @@ struct LowerState {
             if (!callee_fn->params.empty() && hir.types.is_consume(callee_fn->params[0].type)) {
                 cm.consumes_arg0 = true;
             }
-            cm.acquires_lock = callee_fn->acquires_lock;
-            cm.releases_lock = callee_fn->releases_lock;
-            cm.requires_lock = callee_fn->requires_lock;
+            if (!callee_fn->acquires_lock.empty()) {
+                cm.acquires_lock_id = fn->intern_lock(mod->intern_str(callee_fn->acquires_lock));
+            }
+            if (!callee_fn->releases_lock.empty()) {
+                cm.releases_lock_id = fn->intern_lock(mod->intern_str(callee_fn->releases_lock));
+            }
+            if (!callee_fn->requires_lock.empty()) {
+                cm.requires_lock_id = fn->intern_lock(mod->intern_str(callee_fn->requires_lock));
+            }
             if (callee_fn->fails_pred.is_valid()) {
                 cm.fails_kind = "eq0";
                 const auto& fp = ast.exprs[callee_fn->fails_pred].kind;
@@ -1095,93 +1107,98 @@ struct LowerState {
         // If `else .error` is provided, we immediately emit the check, satisfying must_check!
         if (!cs.else_label.empty()) cm.ignore_result = true;
 
-        ci.call_meta = cm;
+        if (cm.must_check && !cm.ignore_result) fn->has_must_check = true;
+        if (cm.returns_owned || cm.consumes_arg0) fn->has_ownership = true;
+        if (cm.fails_kind == "eq0" && !cm.must_check && !cm.ignore_result) {
+            fn->has_refinement = true;
+        }
+
+        const std::string_view fails_kind = cm.fails_kind;
         if (cm.returns_owned) ci.marks_owned_def = true;
         if (cm.consumes_arg0) ci.marks_owned_consume = true;
-        emit(std::move(ci));
+        ci.call_meta = fn->add_call_meta(std::move(cm));
+        emit(ci);
 
         // Optional `else .error` automatic failure branch!
         if (!cs.else_label.empty()) {
             typename Arch::Reg ret_r = static_cast<typename Arch::Reg>(abi.int_rets[0]);
             if constexpr (std::is_same_v<Arch, arch::X86_64>) {
-                if (cm.fails_kind == "carry") {
+                if (fails_kind == "carry") {
                     MirInst<Arch> j;
                     j.mnemonic = "jc";
-                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.ops = {LabelOp{cs.else_label, BlockId::invalid()}};
                     j.span = span;
-                    emit(std::move(j));
-                } else if (cm.fails_kind == "lt0") {
+                    emit(j);
+                } else if (fails_kind == "lt0") {
                     MirInst<Arch> c;
                     c.mnemonic = "cmp";
                     c.ops = {PhysRegOp<Arch>{ret_r}, ImmOp{0, {}}};
                     c.span = span;
-                    emit(std::move(c));
+                    emit(c);
                     MirInst<Arch> j;
                     j.mnemonic = "jl";
-                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.ops = {LabelOp{cs.else_label, BlockId::invalid()}};
                     j.span = span;
-                    emit(std::move(j));
-                } else if (cm.fails_kind == "eq_neg1") {
+                    emit(j);
+                } else if (fails_kind == "eq_neg1") {
                     MirInst<Arch> c;
                     c.mnemonic = "cmp";
                     c.ops = {PhysRegOp<Arch>{ret_r}, ImmOp{-1, {}}};
                     c.span = span;
-                    emit(std::move(c));
+                    emit(c);
                     MirInst<Arch> j;
                     j.mnemonic = "je";
-                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.ops = {LabelOp{cs.else_label, BlockId::invalid()}};
                     j.span = span;
-                    emit(std::move(j));
+                    emit(j);
                 } else {
                     MirInst<Arch> t;
                     t.mnemonic = "test";
                     t.ops = {PhysRegOp<Arch>{ret_r}, PhysRegOp<Arch>{ret_r}};
                     t.span = span;
-                    emit(std::move(t));
+                    emit(t);
                     MirInst<Arch> j;
                     j.mnemonic = "jz";
-                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.ops = {LabelOp{cs.else_label, BlockId::invalid()}};
                     j.span = span;
-                    emit(std::move(j));
+                    emit(j);
                 }
             } else {
-                if (cm.fails_kind == "carry") {
+                if (fails_kind == "carry") {
                     MirInst<Arch> j;
                     j.mnemonic = "b.cs";
-                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.ops = {LabelOp{cs.else_label, BlockId::invalid()}};
                     j.span = span;
-                    emit(std::move(j));
-                } else if (cm.fails_kind == "lt0") {
+                    emit(j);
+                } else if (fails_kind == "lt0") {
                     MirInst<Arch> c;
                     c.mnemonic = "cmp";
                     c.ops = {PhysRegOp<Arch>{ret_r}, ImmOp{0, {}}};
                     c.span = span;
-                    emit(std::move(c));
+                    emit(c);
                     MirInst<Arch> j;
                     j.mnemonic = "b.lt";
-                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.ops = {LabelOp{cs.else_label, BlockId::invalid()}};
                     j.span = span;
-                    emit(std::move(j));
-                } else if (cm.fails_kind == "eq_neg1") {
-                    // Compare ret_r == -1 via `adds xzr, ret_r, #1; b.eq else_label`
+                    emit(j);
+                } else if (fails_kind == "eq_neg1") {
                     MirInst<Arch> c;
                     c.mnemonic = "adds";
                     c.ops = {PhysRegOp<Arch>{gen::aarch64::Reg::XZR}, PhysRegOp<Arch>{ret_r},
                              ImmOp{1, {}}};
                     c.span = span;
-                    emit(std::move(c));
+                    emit(c);
                     MirInst<Arch> j;
                     j.mnemonic = "b.eq";
-                    j.ops = {LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    j.ops = {LabelOp{cs.else_label, BlockId::invalid()}};
                     j.span = span;
-                    emit(std::move(j));
+                    emit(j);
                 } else {
                     MirInst<Arch> cb;
                     cb.mnemonic = "cbz";
-                    cb.ops = {PhysRegOp<Arch>{ret_r},
-                              LabelOp{std::string(cs.else_label), BlockId::invalid()}};
+                    cb.ops = {PhysRegOp<Arch>{ret_r}, LabelOp{cs.else_label, BlockId::invalid()}};
                     cb.span = span;
-                    emit(std::move(cb));
+                    emit(cb);
                 }
             }
         }
@@ -1207,7 +1224,7 @@ struct LowerState {
         match(
             sn.kind,
             [&](const fe::LabelStmt& s) {
-                start_block(std::string(s.name));
+                start_block(s.name);
             },
             [&](const fe::RegDeclStmt& s) {
                 sema::TypeId ty = s.type.is_valid() ? ct.resolve_type_expr(s.type, hir.types)
@@ -1252,13 +1269,11 @@ struct LowerState {
             [&](const fe::ReturnStmt&) { emit_return(sn.span); },
             [&](const fe::CallStmt& s) { lower_call(s, sn.span); },
             [&](const fe::IfStmt& s) {
-                std::string else_lbl = fresh_label("else");
-                std::string end_lbl = fresh_label("endif");
+                std::string_view else_lbl = fresh_label("else");
+                std::string_view end_lbl = fresh_label("endif");
                 bool has_else = !s.else_body.empty();
                 emit_branch_if_false(s.cond, has_else ? else_lbl : end_lbl, sn.span);
 
-                // When `unlikely` is specified, the `then` branch is cold; when `likely` is
-                // specified, the `else` branch (if any) is cold.
                 if (s.hint == fe::BranchHint::Unlikely) {
                     start_block(fresh_label("then"), /*is_cold=*/true);
                 }
@@ -1271,7 +1286,7 @@ struct LowerState {
                     jmp.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
                     jmp.ops = {LabelOp{end_lbl, BlockId::invalid()}};
                     jmp.span = sn.span;
-                    emit(std::move(jmp));
+                    emit(jmp);
 
                     start_block(else_lbl, s.hint == fe::BranchHint::Likely);
                     reg_scopes.emplace_back();
@@ -1281,8 +1296,8 @@ struct LowerState {
                 start_block(end_lbl);
             },
             [&](const fe::WhileStmt& s) {
-                std::string head = fresh_label("while");
-                std::string end = fresh_label("endwhile");
+                std::string_view head = fresh_label("while");
+                std::string_view end = fresh_label("endwhile");
                 start_block(head);
                 emit_branch_if_false(s.cond, end, sn.span);
 
@@ -1296,12 +1311,12 @@ struct LowerState {
                 back.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
                 back.ops = {LabelOp{head, BlockId::invalid()}};
                 back.span = sn.span;
-                emit(std::move(back));
+                emit(back);
                 start_block(end);
             },
             [&](const fe::LoopStmt& s) {
-                std::string head = fresh_label("loop");
-                std::string end = fresh_label("endloop");
+                std::string_view head = fresh_label("loop");
+                std::string_view end = fresh_label("endloop");
                 start_block(head);
 
                 loop_stack.emplace_back(end, head);
@@ -1314,7 +1329,7 @@ struct LowerState {
                 back.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
                 back.ops = {LabelOp{head, BlockId::invalid()}};
                 back.span = sn.span;
-                emit(std::move(back));
+                emit(back);
                 start_block(end);
             },
             [&](const fe::BreakStmt&) {
@@ -1323,7 +1338,7 @@ struct LowerState {
                     j.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
                     j.ops = {LabelOp{loop_stack.back().first, BlockId::invalid()}};
                     j.span = sn.span;
-                    emit(std::move(j));
+                    emit(j);
                 }
             },
             [&](const fe::ContinueStmt&) {
@@ -1332,11 +1347,10 @@ struct LowerState {
                     j.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
                     j.ops = {LabelOp{loop_stack.back().second, BlockId::invalid()}};
                     j.span = span_or(sn.span);
-                    emit(std::move(j));
+                    emit(j);
                 }
             },
             [&](const fe::MatchStmt& s) {
-                // Lower `match val { PAT => .lbl | { ... } else => ... }`
                 std::optional<MirOperand<Arch>> scrut;
                 if (auto* id = std::get_if<fe::IdentExpr>(&ast.exprs[s.scrutinee].kind)) {
                     if (const auto* rb = lookup_reg(id->name)) {
@@ -1347,45 +1361,45 @@ struct LowerState {
                     }
                 }
                 if (!scrut.has_value()) return;
-                std::string end_lbl = fresh_label("endmatch");
-                std::vector<std::pair<std::string, const fe::MatchArm*>> inline_arms;
+                std::string_view end_lbl = fresh_label("endmatch");
+                std::vector<std::pair<std::string_view, const fe::MatchArm*>> inline_arms;
                 const fe::MatchArm* else_arm = nullptr;
 
                 for (const auto& arm : s.arms) {
                     if (arm.is_else) { else_arm = &arm; continue; }
                     auto pv = ct.eval_int(arm.pattern);
                     if (!pv.has_value()) continue;
-                    std::string target = !arm.jump_label.empty()
-                                             ? std::string(arm.jump_label)
-                                             : fresh_label("arm");
+                    std::string_view target = !arm.jump_label.empty()
+                                                  ? arm.jump_label
+                                                  : fresh_label("arm");
                     if (arm.jump_label.empty()) inline_arms.emplace_back(target, &arm);
 
                     MirInst<Arch> c;
                     c.mnemonic = "cmp";
                     c.ops = {*scrut, ImmOp{*pv, {}}};
                     c.span = arm.span;
-                    emit(std::move(c));
+                    emit(c);
 
                     MirInst<Arch> j;
                     j.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "je" : "b.eq";
                     j.ops = {LabelOp{target, BlockId::invalid()}};
                     j.span = arm.span;
-                    emit(std::move(j));
+                    emit(j);
                 }
                 if (else_arm) {
                     if (!else_arm->jump_label.empty()) {
                         MirInst<Arch> j;
                         j.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
-                        j.ops = {LabelOp{std::string(else_arm->jump_label), BlockId::invalid()}};
+                        j.ops = {LabelOp{else_arm->jump_label, BlockId::invalid()}};
                         j.span = else_arm->span;
-                        emit(std::move(j));
+                        emit(j);
                     } else {
                         lower_stmts(ast.stmt_lists.get(else_arm->body));
                         MirInst<Arch> j;
                         j.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
                         j.ops = {LabelOp{end_lbl, BlockId::invalid()}};
                         j.span = else_arm->span;
-                        emit(std::move(j));
+                        emit(j);
                     }
                 }
                 for (const auto& [lbl, arm] : inline_arms) {
@@ -1395,7 +1409,7 @@ struct LowerState {
                     j.mnemonic = std::is_same_v<Arch, arch::X86_64> ? "jmp" : "b";
                     j.ops = {LabelOp{end_lbl, BlockId::invalid()}};
                     j.span = arm->span;
-                    emit(std::move(j));
+                    emit(j);
                 }
                 if (!inline_arms.empty() || (else_arm && else_arm->jump_label.empty())) {
                     start_block(end_lbl);
@@ -1418,6 +1432,7 @@ struct LowerState {
             [&](const fe::OptimizeStmt& s) {
                 bool prev = cur_optimize;
                 cur_optimize = true;
+                fn->has_optimize_blocks = true;
                 lower_stmts(ast.stmt_lists.get(s.body));
                 cur_optimize = prev;
             },
@@ -1459,50 +1474,59 @@ struct LowerState {
                 if (try_lower_pseudo(s, sn.span)) return;
 
                 MirInst<Arch> mi;
-                mi.mnemonic = std::string(s.mnemonic);
+                mi.mnemonic = s.mnemonic;
                 mi.span = sn.span;
                 if (!s.flag_out.empty()) {
-                    mi.flag_out = std::string(s.flag_out);
-                    flag_handles.insert(mi.flag_out);
+                    mi.flag_out_id = fn->intern_flag(s.flag_out);
                 }
 
                 auto raw_ops = ast.operand_lists.get(s.operands);
                 for (std::size_t i = 0; i < raw_ops.size(); ++i) {
                     // Check if first operand is a bound CPU flag handle (`je cmp_flags, .lbl`)!
-                    if (i == 0) {
+                    if (i == 0 && fn->has_flag_handles) {
                         if (auto* rs = std::get_if<fe::RegOrSymOp>(&ast.operands[raw_ops[0]].kind);
-                            rs && rs->subreg.empty() && flag_handles.contains(std::string(rs->name))) {
-                            mi.flag_in = std::string(rs->name);
-                            continue;
+                            rs && rs->subreg.empty()) {
+                            if (uint16_t fid = fn->find_flag(rs->name); fid != kNoId) {
+                                mi.flag_in_id = fid;
+                                continue;
+                            }
                         }
                     }
-                    std::string bind_name;
+                    std::string_view bind_name;
                     auto op = lower_operand(raw_ops[i], &bind_name);
                     if (!op.has_value()) return;
-                    if (!bind_name.empty()) {
-                        if (i == 0) mi.def_binding = bind_name;
-                        else if (mi.use_binding.empty()) mi.use_binding = bind_name;
+                    if (!bind_name.empty() && i > 0 && mi.use_binding.empty()) {
+                        mi.use_binding = bind_name;
                     }
-                    mi.ops.push_back(std::move(*op));
+                    if (mi.ops.size() >= mir::SmallOps<MirOperand<Arch>, 4>::kCapacity) {
+                        diag.error(gen::diag_id(gen::DiagCode::E0700), sn.span,
+                                   std::format("instruction '{}' has too many operands (max {})",
+                                               s.mnemonic,
+                                               mir::SmallOps<MirOperand<Arch>, 4>::kCapacity));
+                        return;
+                    }
+                    mi.ops.push_back(*op);
                 }
 
                 // Propagate macro clobber effects attached during sema macro expansion!
-                if (auto it = hir.stmt_macro_effects.find(sid.raw);
-                    it != hir.stmt_macro_effects.end()) {
-                    for (const auto& cl : it->second.clobbers) {
-                        if (cl == "caller_saved") {
-                            mi.extra_clobbers |= abi_caller_saved_mask(fn->abi);
-                            mi.extra_flag_clobbers = 0xFF;
-                        } else if (cl == "flags") {
-                            mi.extra_flag_clobbers = 0xFF;
-                        } else if (auto pr = Arch::parse_reg(cl)) {
-                            mi.extra_clobbers |= Arch::reg_write_mask(*pr);
+                if (!hir.stmt_macro_effects.empty()) {
+                    if (auto it = hir.stmt_macro_effects.find(sid.raw);
+                        it != hir.stmt_macro_effects.end()) {
+                        for (const auto& cl : it->second.clobbers) {
+                            if (cl == "caller_saved") {
+                                mi.extra_clobbers |= abi_caller_saved_mask(fn->abi);
+                                mi.extra_flag_clobbers = 0xFF;
+                            } else if (cl == "flags") {
+                                mi.extra_flag_clobbers = 0xFF;
+                            } else if (auto pr = Arch::parse_reg(cl)) {
+                                mi.extra_clobbers |= Arch::reg_write_mask(*pr);
+                            }
                         }
                     }
                 }
 
                 check_mem_width(mi);
-                emit(std::move(mi));
+                emit(mi);
             },
             [](const auto&) {});
     }
@@ -1591,9 +1615,15 @@ template <arch::TargetArch Arch>
         mf.unchecked_mask = hf.unchecked.empty() ? uint8_t{CHK_NONE}
                                                  : parse_unchecked_list(hf.unchecked);
         mf.returns_owned = hir.types.is_owned(hf.ret_type);
-        mf.acquires_lock = hf.acquires_lock;
-        mf.releases_lock = hf.releases_lock;
-        mf.requires_lock = hf.requires_lock;
+        if (!hf.acquires_lock.empty()) {
+            mf.acquires_lock_id = mf.intern_lock(mod.intern_str(hf.acquires_lock));
+        }
+        if (!hf.releases_lock.empty()) {
+            mf.releases_lock_id = mf.intern_lock(mod.intern_str(hf.releases_lock));
+        }
+        if (!hf.requires_lock.empty()) {
+            mf.requires_lock_id = mf.intern_lock(mod.intern_str(hf.requires_lock));
+        }
         mf.span = hf.span;
 
         if (!hf.has_body) {
@@ -1601,7 +1631,7 @@ template <arch::TargetArch Arch>
             continue;
         }
 
-        detail::LowerState<Arch> st(ast, hir, diag);
+        detail::LowerState<Arch> st(ast, hir, diag, &mod);
         st.fn = &mf;
         st.reg_scopes.emplace_back();
 
@@ -1643,7 +1673,7 @@ template <arch::TargetArch Arch>
             mf.frame_size = local_cursor;
         }
 
-        st.start_block(mf.name);
+        st.start_block(mod.intern_str(mf.name));
         st.emit_prologue(hf.span);
         st.lower_stmts(hf.body);
 
@@ -1652,7 +1682,7 @@ template <arch::TargetArch Arch>
             for (auto& blk : mf.blocks) {
                 for (auto& inst : blk.insts) {
                     for (auto& op : inst.ops) {
-                        if (auto* m = std::get_if<MemOp<Arch>>(&op); m && !m->local_name.empty()) {
+                        if (auto* m = std::get_if<MemOp<Arch>>(&op); m && m->local_idx != kNoId) {
                             m->base = gen::aarch64::Reg::SP;
                         }
                     }
@@ -1675,7 +1705,7 @@ template <arch::TargetArch Arch>
                                                  : parse_unchecked_list(hh.unchecked);
         mf.span = hh.span;
 
-        detail::LowerState<Arch> st(ast, hir, diag);
+        detail::LowerState<Arch> st(ast, hir, diag, &mod);
         st.fn = &mf;
         st.reg_scopes.emplace_back();
         mf.entry_live_units |= Arch::reg_unit_mask(Arch::kStackPtr);
@@ -1693,7 +1723,7 @@ template <arch::TargetArch Arch>
             }
         }
 
-        st.start_block(mf.name);
+        st.start_block(mod.intern_str(mf.name));
         st.lower_stmts(hh.body);
         mod.functions.push_back(std::move(mf));
     }

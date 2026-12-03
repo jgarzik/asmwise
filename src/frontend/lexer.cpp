@@ -2,55 +2,90 @@
 
 #include "diag_table.hpp"
 
-#include <cctype>
+#include <array>
 #include <format>
 
 namespace aw::fe {
 
 namespace {
-constexpr bool is_ident_start(char c) noexcept {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+
+// Bit flags for O(1) character classification without branch chains.
+enum CharFlag : uint8_t {
+    CF_NONE        = 0,
+    CF_IDENT_START = 1u << 0,
+    CF_IDENT_CONT  = 1u << 1,
+    CF_DIGIT       = 1u << 2,
+    CF_SPACE       = 1u << 3,
+};
+
+consteval std::array<uint8_t, 256> make_char_table() noexcept {
+    std::array<uint8_t, 256> t{};
+    for (int c = 'a'; c <= 'z'; ++c) t[c] = CF_IDENT_START | CF_IDENT_CONT;
+    for (int c = 'A'; c <= 'Z'; ++c) t[c] = CF_IDENT_START | CF_IDENT_CONT;
+    t['_'] = CF_IDENT_START | CF_IDENT_CONT;
+    for (int c = '0'; c <= '9'; ++c) t[c] = CF_IDENT_CONT | CF_DIGIT;
+    t[' '] = CF_SPACE;
+    t['\t'] = CF_SPACE;
+    t['\r'] = CF_SPACE;
+    return t;
 }
-constexpr bool is_ident_cont(char c) noexcept {
-    return is_ident_start(c) || (c >= '0' && c <= '9');
+
+consteval std::array<int8_t, 256> make_hex_table() noexcept {
+    std::array<int8_t, 256> t{};
+    for (auto& v : t) v = -1;
+    for (int c = '0'; c <= '9'; ++c) t[c] = static_cast<int8_t>(c - '0');
+    for (int c = 'a'; c <= 'f'; ++c) t[c] = static_cast<int8_t>(10 + (c - 'a'));
+    for (int c = 'A'; c <= 'F'; ++c) t[c] = static_cast<int8_t>(10 + (c - 'A'));
+    return t;
 }
-constexpr int hex_val(char c) noexcept {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
+
+inline constexpr auto kCharTable = make_char_table();
+inline constexpr auto kHexTable = make_hex_table();
+
+inline bool is_ident_start(char c) noexcept {
+    return (kCharTable[static_cast<unsigned char>(c)] & CF_IDENT_START) != 0;
 }
+inline bool is_ident_cont(char c) noexcept {
+    return (kCharTable[static_cast<unsigned char>(c)] & CF_IDENT_CONT) != 0;
+}
+inline int hex_val(char c) noexcept {
+    return kHexTable[static_cast<unsigned char>(c)];
+}
+
 }  // namespace
 
 Lexer::Lexer(const SourceManager& sm, FileId file, DiagEngine& diag)
     : file_(file), src_(sm.file(file).content()), diag_(diag) {}
 
 Token Lexer::make_tok(TokenKind k, uint32_t start, uint32_t len, uint64_t iv) const noexcept {
-    return Token{k, SourceSpan{file_, start, len}, src_.substr(start, len), iv};
+    return Token{k, SourceSpan{file_, start, len}, std::string_view{src_.data() + start, len}, iv};
 }
 
 void Lexer::skip_spaces_and_comments() {
-    while (!eof()) {
-        char c = peek();
-        if (c == ' ' || c == '\t' || c == '\r') {
-            advance();
-        } else if (c == ';' || (c == '/' && peek(1) == '/')) {
-            while (!eof() && peek() != '\n') advance();
-        } else if (c == '/' && peek(1) == '*') {
-            uint32_t start = pos_;
-            advance();
-            advance();
+    const char* data = src_.data();
+    const uint32_t n = static_cast<uint32_t>(src_.size());
+    uint32_t p = pos_;
+    while (p < n) {
+        unsigned char uc = static_cast<unsigned char>(data[p]);
+        if ((kCharTable[uc] & CF_SPACE) != 0) {
+            ++p;
+        } else if (uc == ';' || (uc == '/' && p + 1 < n && data[p + 1] == '/')) {
+            p += (uc == ';') ? 1u : 2u;
+            while (p < n && data[p] != '\n') ++p;
+        } else if (uc == '/' && p + 1 < n && data[p + 1] == '*') {
+            uint32_t start = p;
+            p += 2;
             bool closed = false;
-            while (!eof()) {
-                if (peek() == '*' && peek(1) == '/') {
-                    advance();
-                    advance();
+            while (p + 1 < n) {
+                if (data[p] == '*' && data[p + 1] == '/') {
+                    p += 2;
                     closed = true;
                     break;
                 }
-                advance();
+                ++p;
             }
             if (!closed) {
+                p = n;
                 diag_.error(gen::diag_id(gen::DiagCode::E0002), SourceSpan{file_, start, 2},
                             "unterminated block comment");
             }
@@ -58,53 +93,63 @@ void Lexer::skip_spaces_and_comments() {
             break;
         }
     }
+    pos_ = p;
 }
 
 Token Lexer::lex_number() {
+    const char* data = src_.data();
+    const uint32_t n = static_cast<uint32_t>(src_.size());
     uint32_t start = pos_;
+    uint32_t p = pos_;
     uint64_t val = 0;
     int base = 10;
 
-    if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
-        base = 16;
-        advance();
-        advance();
-    } else if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
-        base = 2;
-        advance();
-        advance();
-    } else if (peek() == '0' && (peek(1) == 'o' || peek(1) == 'O')) {
-        base = 8;
-        advance();
-        advance();
+    if (data[p] == '0' && p + 1 < n) {
+        char c1 = data[p + 1];
+        if (c1 == 'x' || c1 == 'X') { base = 16; p += 2; }
+        else if (c1 == 'b' || c1 == 'B') { base = 2; p += 2; }
+        else if (c1 == 'o' || c1 == 'O') { base = 8; p += 2; }
     }
 
     bool has_digits = false;
     bool is_float = false;
-    while (!eof()) {
-        char c = peek();
-        if (c == '_') {
-            advance();
-            continue;
-        }
-        if (base == 10 && c == '.' && peek(1) >= '0' && peek(1) <= '9') {
-            is_float = true;
-            advance();
-            while (!eof() && ((peek() >= '0' && peek() <= '9') || peek() == '_')) advance();
-            if (peek() == 'e' || peek() == 'E') {
-                advance();
-                if (peek() == '+' || peek() == '-') advance();
-                while (!eof() && ((peek() >= '0' && peek() <= '9') || peek() == '_')) advance();
+    if (base == 10) {
+        // Fast decimal path (99% of integer literals)
+        while (p < n) {
+            char c = data[p];
+            if (c >= '0' && c <= '9') {
+                has_digits = true;
+                val = val * 10u + static_cast<uint64_t>(c - '0');
+                ++p;
+            } else if (c == '_') {
+                ++p;
+            } else if (c == '.' && p + 1 < n && data[p + 1] >= '0' && data[p + 1] <= '9') {
+                is_float = true;
+                ++p;
+                while (p < n && ((data[p] >= '0' && data[p] <= '9') || data[p] == '_')) ++p;
+                if (p < n && (data[p] == 'e' || data[p] == 'E')) {
+                    ++p;
+                    if (p < n && (data[p] == '+' || data[p] == '-')) ++p;
+                    while (p < n && ((data[p] >= '0' && data[p] <= '9') || data[p] == '_')) ++p;
+                }
+                break;
+            } else {
+                break;
             }
-            break;
         }
-        int d = hex_val(c);
-        if (d < 0 || d >= base) break;
-        has_digits = true;
-        val = val * static_cast<uint64_t>(base) + static_cast<uint64_t>(d);
-        advance();
+    } else {
+        while (p < n) {
+            char c = data[p];
+            if (c == '_') { ++p; continue; }
+            int d = hex_val(c);
+            if (d < 0 || d >= base) break;
+            has_digits = true;
+            val = val * static_cast<uint64_t>(base) + static_cast<uint64_t>(d);
+            ++p;
+        }
     }
 
+    pos_ = p;
     if (!has_digits && base != 10) {
         diag_.error(gen::diag_id(gen::DiagCode::E0003), SourceSpan{file_, start, pos_ - start},
                     "invalid integer literal: expected digits after base prefix");
@@ -113,17 +158,20 @@ Token Lexer::lex_number() {
 }
 
 Token Lexer::lex_string() {
+    const char* data = src_.data();
+    const uint32_t n = static_cast<uint32_t>(src_.size());
     uint32_t start = pos_;
-    advance();  // opening '"'
-    while (!eof() && peek() != '"' && peek() != '\n') {
-        if (peek() == '\\' && pos_ + 1 < src_.size()) advance();
-        advance();
+    uint32_t p = pos_ + 1;  // opening '"'
+    while (p < n && data[p] != '"' && data[p] != '\n') {
+        if (data[p] == '\\' && p + 1 < n) ++p;
+        ++p;
     }
-    if (eof() || peek() != '"') {
+    if (p >= n || data[p] != '"') {
+        pos_ = p;
         diag_.error(gen::diag_id(gen::DiagCode::E0002), SourceSpan{file_, start, pos_ - start},
                     "unterminated string literal");
     } else {
-        advance();
+        pos_ = p + 1;
     }
     return make_tok(TokenKind::StringLit, start, pos_ - start);
 }
@@ -158,227 +206,253 @@ Token Lexer::lex_char() {
     return make_tok(TokenKind::CharLit, start, pos_ - start, val);
 }
 
-Token Lexer::lex_ident_or_kw() {
-    uint32_t start = pos_;
-    while (!eof() && is_ident_cont(peek())) advance();
-    std::string_view word = src_.substr(start, pos_ - start);
-    TokenKind kw = lookup_keyword(word);
-    return make_tok(kw, start, pos_ - start);
-}
-
-Token Lexer::lex_dot_ident() {
-    uint32_t start = pos_;
-    advance();  // '.'
-    while (!eof() && is_ident_cont(peek())) advance();
-    return make_tok(TokenKind::DotIdent, start, pos_ - start);
-}
-
 std::vector<Token> Lexer::tokenize() {
     std::vector<Token> tokens;
-    tokens.reserve(src_.size() / 4 + 16);
+    tokens.reserve(src_.size() / 3 + 16);
+
+    const char* data = src_.data();
+    const uint32_t n = static_cast<uint32_t>(src_.size());
+    const FileId fid = file_;
+    uint32_t p = pos_;
 
     while (true) {
-        skip_spaces_and_comments();
-        if (eof()) break;
+        // Inline fast whitespace skip before falling back to comment skipper
+        while (p < n && (kCharTable[static_cast<unsigned char>(data[p])] & CF_SPACE) != 0) {
+            ++p;
+        }
+        if (p < n && (data[p] == ';' || data[p] == '/')) {
+            pos_ = p;
+            skip_spaces_and_comments();
+            p = pos_;
+        }
+        if (p >= n) break;
 
-        uint32_t start = pos_;
-        char c = peek();
+        uint32_t start = p;
+        char c = data[p];
 
         if (c == '\n') {
-            advance();
+            ++p;
             if (paren_depth_ == 0 && bracket_depth_ == 0) {
                 if (!tokens.empty() && tokens.back().kind != TokenKind::Newline) {
-                    tokens.push_back(make_tok(TokenKind::Newline, start, 1));
+                    tokens.emplace_back(TokenKind::Newline, SourceSpan{fid, start, 1},
+                                        std::string_view{data + start, 1}, 0u);
                 }
             }
             continue;
         }
 
-        if (c >= '0' && c <= '9') {
+        uint8_t cf = kCharTable[static_cast<unsigned char>(c)];
+        if ((cf & CF_IDENT_START) != 0) {
+            ++p;
+            while (p < n && (kCharTable[static_cast<unsigned char>(data[p])] & CF_IDENT_CONT) != 0) {
+                ++p;
+            }
+            uint32_t len = p - start;
+            std::string_view word{data + start, len};
+            tokens.emplace_back(lookup_keyword(word), SourceSpan{fid, start, len}, word, 0u);
+            continue;
+        }
+        if ((cf & CF_DIGIT) != 0) {
+            pos_ = p;
             tokens.push_back(lex_number());
+            p = pos_;
             continue;
         }
         if (c == '"') {
+            pos_ = p;
             tokens.push_back(lex_string());
+            p = pos_;
             continue;
         }
         if (c == '\'') {
+            pos_ = p;
             tokens.push_back(lex_char());
+            p = pos_;
             continue;
         }
-        if (is_ident_start(c)) {
-            tokens.push_back(lex_ident_or_kw());
-            continue;
-        }
-        if (c == '.' && is_ident_start(peek(1))) {
-            // Adjacent `.field` (no whitespace after Ident/)/]) vs whitespace-separated `.local_label`.
+        if (c == '.' && p + 1 < n && is_ident_start(data[p + 1])) {
             bool attached_member =
                 !tokens.empty() && tokens.back().span.end() == start &&
                 (tokens.back().kind == TokenKind::Ident ||
                  tokens.back().kind == TokenKind::RParen ||
                  tokens.back().kind == TokenKind::RBracket);
             if (!attached_member) {
-                tokens.push_back(lex_dot_ident());
+                ++p;
+                while (p < n &&
+                       (kCharTable[static_cast<unsigned char>(data[p])] & CF_IDENT_CONT) != 0) {
+                    ++p;
+                }
+                uint32_t len = p - start;
+                tokens.emplace_back(TokenKind::DotIdent, SourceSpan{fid, start, len},
+                                    std::string_view{data + start, len}, 0u);
                 continue;
             }
         }
 
         // Operators and punctuation
-        advance();
+        ++p;
         switch (c) {
-            case '{': tokens.push_back(make_tok(TokenKind::LBrace, start, 1)); break;
-            case '}': tokens.push_back(make_tok(TokenKind::RBrace, start, 1)); break;
-            case '(': ++paren_depth_; tokens.push_back(make_tok(TokenKind::LParen, start, 1)); break;
-            case ')':
-                if (paren_depth_ > 0) --paren_depth_;
-                tokens.push_back(make_tok(TokenKind::RParen, start, 1));
-                break;
-            case '[': ++bracket_depth_; tokens.push_back(make_tok(TokenKind::LBracket, start, 1)); break;
+            case ',': tokens.emplace_back(TokenKind::Comma, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '[': ++bracket_depth_; tokens.emplace_back(TokenKind::LBracket, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
             case ']':
                 if (bracket_depth_ > 0) --bracket_depth_;
-                tokens.push_back(make_tok(TokenKind::RBracket, start, 1));
+                tokens.emplace_back(TokenKind::RBracket, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u);
                 break;
-            case ',': tokens.push_back(make_tok(TokenKind::Comma, start, 1)); break;
-            case ':': tokens.push_back(make_tok(TokenKind::Colon, start, 1)); break;
-            case '@': tokens.push_back(make_tok(TokenKind::At, start, 1)); break;
-            case '~': tokens.push_back(make_tok(TokenKind::Tilde, start, 1)); break;
-            case '#': tokens.push_back(make_tok(TokenKind::Hash, start, 1)); break;
-            case '*': tokens.push_back(make_tok(TokenKind::Star, start, 1)); break;
-            case '/': tokens.push_back(make_tok(TokenKind::Slash, start, 1)); break;
-            case '%': tokens.push_back(make_tok(TokenKind::Percent, start, 1)); break;
-            case '.':
-                if (peek() == '.') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::DotDot, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Dot, start, 1));
+            case ':': tokens.emplace_back(TokenKind::Colon, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '{': tokens.emplace_back(TokenKind::LBrace, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '}': tokens.emplace_back(TokenKind::RBrace, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '(': ++paren_depth_; tokens.emplace_back(TokenKind::LParen, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case ')':
+                if (paren_depth_ > 0) --paren_depth_;
+                tokens.emplace_back(TokenKind::RParen, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u);
+                break;
+            case '@': tokens.emplace_back(TokenKind::At, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '~': tokens.emplace_back(TokenKind::Tilde, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '#': tokens.emplace_back(TokenKind::Hash, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '*': tokens.emplace_back(TokenKind::Star, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '/': tokens.emplace_back(TokenKind::Slash, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            case '%': tokens.emplace_back(TokenKind::Percent, SourceSpan{fid, start, 1}, std::string_view{data + start, 1}, 0u); break;
+            default: {
+                pos_ = p;
+                switch (c) {
+                    case '.':
+                        if (peek() == '.') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::DotDot, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Dot, start, 1));
+                        }
+                        break;
+                    case '+':
+                        if (peek() == '=') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::PlusEq, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Plus, start, 1));
+                        }
+                        break;
+                    case '-':
+                        if (peek() == '>') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::Arrow, start, 2));
+                        } else if (peek() == '=') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::MinusEq, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Minus, start, 1));
+                        }
+                        break;
+                    case '=':
+                        if (peek() == '=') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::EqEq, start, 2));
+                        } else if (peek() == '>') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::FatArrow, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Eq, start, 1));
+                        }
+                        break;
+                    case '!':
+                        if (peek() == '=') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::BangEq, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Bang, start, 1));
+                        }
+                        break;
+                    case '&':
+                        if (peek() == '&') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::AmpAmp, start, 2));
+                        } else if (peek() == '=') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::AmpEq, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Amp, start, 1));
+                        }
+                        break;
+                    case '|':
+                        if (peek() == '|') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::PipePipe, start, 2));
+                        } else if (peek() == '=') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::PipeEq, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Pipe, start, 1));
+                        }
+                        break;
+                    case '^':
+                        if (peek() == '=') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::CaretEq, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Caret, start, 1));
+                        }
+                        break;
+                    case '<':
+                        if (peek() == '<') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::Shl, start, 2));
+                        } else if (peek() == '=') {
+                            advance();
+                            if (peek() == 's' && !is_ident_cont(peek(1))) {
+                                advance();
+                                tokens.push_back(make_tok(TokenKind::LtEqS, start, 3));
+                            } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
+                                advance();
+                                tokens.push_back(make_tok(TokenKind::LtEqU, start, 3));
+                            } else {
+                                tokens.push_back(make_tok(TokenKind::LtEq, start, 2));
+                            }
+                        } else if (peek() == 's' && !is_ident_cont(peek(1))) {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::LtS, start, 2));
+                        } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::LtU, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Lt, start, 1));
+                        }
+                        break;
+                    case '>':
+                        if (peek() == '>') {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::Shr, start, 2));
+                        } else if (peek() == '=') {
+                            advance();
+                            if (peek() == 's' && !is_ident_cont(peek(1))) {
+                                advance();
+                                tokens.push_back(make_tok(TokenKind::GtEqS, start, 3));
+                            } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
+                                advance();
+                                tokens.push_back(make_tok(TokenKind::GtEqU, start, 3));
+                            } else {
+                                tokens.push_back(make_tok(TokenKind::GtEq, start, 2));
+                            }
+                        } else if (peek() == 's' && !is_ident_cont(peek(1))) {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::GtS, start, 2));
+                        } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
+                            advance();
+                            tokens.push_back(make_tok(TokenKind::GtU, start, 2));
+                        } else {
+                            tokens.push_back(make_tok(TokenKind::Gt, start, 1));
+                        }
+                        break;
+                    default:
+                        diag_.error(gen::diag_id(gen::DiagCode::E0001), SourceSpan{fid, start, 1},
+                                    std::format("unexpected character '{}'", c));
+                        break;
                 }
+                p = pos_;
                 break;
-            case '+':
-                if (peek() == '=') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::PlusEq, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Plus, start, 1));
-                }
-                break;
-            case '-':
-                if (peek() == '>') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::Arrow, start, 2));
-                } else if (peek() == '=') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::MinusEq, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Minus, start, 1));
-                }
-                break;
-            case '=':
-                if (peek() == '=') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::EqEq, start, 2));
-                } else if (peek() == '>') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::FatArrow, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Eq, start, 1));
-                }
-                break;
-            case '!':
-                if (peek() == '=') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::BangEq, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Bang, start, 1));
-                }
-                break;
-            case '&':
-                if (peek() == '&') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::AmpAmp, start, 2));
-                } else if (peek() == '=') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::AmpEq, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Amp, start, 1));
-                }
-                break;
-            case '|':
-                if (peek() == '|') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::PipePipe, start, 2));
-                } else if (peek() == '=') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::PipeEq, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Pipe, start, 1));
-                }
-                break;
-            case '^':
-                if (peek() == '=') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::CaretEq, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Caret, start, 1));
-                }
-                break;
-            case '<':
-                if (peek() == '<') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::Shl, start, 2));
-                } else if (peek() == '=') {
-                    advance();
-                    if (peek() == 's' && !is_ident_cont(peek(1))) {
-                        advance();
-                        tokens.push_back(make_tok(TokenKind::LtEqS, start, 3));
-                    } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
-                        advance();
-                        tokens.push_back(make_tok(TokenKind::LtEqU, start, 3));
-                    } else {
-                        tokens.push_back(make_tok(TokenKind::LtEq, start, 2));
-                    }
-                } else if (peek() == 's' && !is_ident_cont(peek(1))) {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::LtS, start, 2));
-                } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::LtU, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Lt, start, 1));
-                }
-                break;
-            case '>':
-                if (peek() == '>') {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::Shr, start, 2));
-                } else if (peek() == '=') {
-                    advance();
-                    if (peek() == 's' && !is_ident_cont(peek(1))) {
-                        advance();
-                        tokens.push_back(make_tok(TokenKind::GtEqS, start, 3));
-                    } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
-                        advance();
-                        tokens.push_back(make_tok(TokenKind::GtEqU, start, 3));
-                    } else {
-                        tokens.push_back(make_tok(TokenKind::GtEq, start, 2));
-                    }
-                } else if (peek() == 's' && !is_ident_cont(peek(1))) {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::GtS, start, 2));
-                } else if (peek() == 'u' && !is_ident_cont(peek(1))) {
-                    advance();
-                    tokens.push_back(make_tok(TokenKind::GtU, start, 2));
-                } else {
-                    tokens.push_back(make_tok(TokenKind::Gt, start, 1));
-                }
-                break;
-            default:
-                diag_.error(gen::diag_id(gen::DiagCode::E0001), SourceSpan{file_, start, 1},
-                            std::format("unexpected character '{}'", c));
-                break;
+            }
         }
     }
 
+    pos_ = p;
     tokens.push_back(make_tok(TokenKind::Eof, pos_, 0));
     return tokens;
 }

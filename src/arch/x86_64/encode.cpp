@@ -19,25 +19,24 @@ bool needs_spl_rex(Reg r) noexcept {
     return r == Reg::SPL || r == Reg::BPL || r == Reg::SIL || r == Reg::DIL;
 }
 
-bool match_operand(OpClass cls, const mir::MirOperand<X86_64>& op,
-                   std::optional<int64_t> local_disp, bool prefer_short) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool match_operand(OpClass cls, const mir::MirOperand<X86_64>& op,
+                          std::optional<int64_t> local_disp, bool prefer_short) noexcept {
     if (cls == OpClass::None) return false;
-    return match(
-        op,
-        [&](const mir::PhysRegOp<X86_64>& pr) -> bool {
+    switch (op.index()) {
+        case 0: {  // PhysRegOp<X86_64>
+            const auto& pr = std::get<0>(op);
             const auto& info = X86_64::reg_info(pr.reg);
             switch (cls) {
-                case OpClass::rax:
-                    return pr.reg == Reg::RAX;
+                case OpClass::rax: return pr.reg == Reg::RAX;
                 case OpClass::r64:
-                case OpClass::rm64:
-                    return info.bank == RegBank::Gpr && info.bits == 64;
+                case OpClass::rm64: return info.bank == RegBank::Gpr && info.bits == 64;
                 case OpClass::r32:
-                case OpClass::rm32:
-                    return info.bank == RegBank::Gpr && info.bits == 32;
+                case OpClass::rm32: return info.bank == RegBank::Gpr && info.bits == 32;
                 case OpClass::r16:
-                case OpClass::rm16:
-                    return info.bank == RegBank::Gpr && info.bits == 16;
+                case OpClass::rm16: return info.bank == RegBank::Gpr && info.bits == 16;
                 case OpClass::r8:
                 case OpClass::rm8:
                     return (info.bank == RegBank::Gpr || info.bank == RegBank::GprHigh8) &&
@@ -45,32 +44,14 @@ bool match_operand(OpClass cls, const mir::MirOperand<X86_64>& op,
                 case OpClass::xmm:
                 case OpClass::xmm_m64:
                 case OpClass::xmm_m32:
-                case OpClass::xmm_m128:
-                    return info.bank == RegBank::Vec;
-                case OpClass::cl:
-                    return pr.reg == Reg::CL;
-                default:
-                    return false;
-            }
-        },
-        [&](const mir::MemOp<X86_64>& m) -> bool {
-            uint8_t w = m.width_bytes;
-            switch (cls) {
-                case OpClass::mem: return true;
-                case OpClass::rm64: return w == 0 || w == 8;
-                case OpClass::rm32: return w == 0 || w == 4;
-                case OpClass::rm16: return w == 0 || w == 2;
-                case OpClass::rm8:  return w == 0 || w == 1;
-                case OpClass::xmm_m64: return w == 0 || w == 8;
-                case OpClass::xmm_m32: return w == 0 || w == 4;
-                case OpClass::xmm_m128: return w == 0 || w == 16;
+                case OpClass::xmm_m128: return info.bank == RegBank::Vec;
+                case OpClass::cl: return pr.reg == Reg::CL;
                 default: return false;
             }
-        },
-        [&](const mir::ImmOp& im) -> bool {
+        }
+        case 2: {  // ImmOp
+            const auto& im = std::get<2>(op);
             if (!im.symbol.empty()) {
-                // Symbolic immediates require an explicit relocation (`imm64` Abs64 or `rel32` PC32);
-                // never match `imm32s`/`imm32` which would silently drop the relocation.
                 return cls == OpClass::imm64 || cls == OpClass::rel32;
             }
             int64_t v = im.value;
@@ -85,18 +66,35 @@ bool match_operand(OpClass cls, const mir::MirOperand<X86_64>& op,
                 case OpClass::rel32: return fits_signed<32>(v);
                 default: return false;
             }
-        },
-        [&](const mir::LabelOp&) -> bool {
+        }
+        case 3: {  // MemOp<X86_64>
+            uint8_t w = std::get<3>(op).width_bytes;
+            switch (cls) {
+                case OpClass::mem: return true;
+                case OpClass::rm64: return w == 0 || w == 8;
+                case OpClass::rm32: return w == 0 || w == 4;
+                case OpClass::rm16: return w == 0 || w == 2;
+                case OpClass::rm8:  return w == 0 || w == 1;
+                case OpClass::xmm_m64: return w == 0 || w == 8;
+                case OpClass::xmm_m32: return w == 0 || w == 4;
+                case OpClass::xmm_m128: return w == 0 || w == 16;
+                default: return false;
+            }
+        }
+        case 4: {  // LabelOp
             if (cls == OpClass::rel8) {
                 return prefer_short && local_disp.has_value() && fits_signed<8>(*local_disp);
             }
             return cls == OpClass::rel32;
-        },
-        [](const auto&) -> bool { return false; });
+        }
+        default:
+            return false;
+    }
 }
 
-Result<void> emit_modrm_sib(ByteBuf& buf, uint8_t reg_field, const mir::MirOperand<X86_64>& rm_op,
-                            uint8_t& rex, std::vector<EncodedReloc>& relocs,
+Result<void> emit_modrm_sib(SmallBytes<16>& buf, uint8_t reg_field,
+                            const mir::MirOperand<X86_64>& rm_op,
+                            uint8_t& rex, SmallArray<EncodedReloc, 2>& relocs,
                             uint8_t trailing_imm_bytes, SourceSpan span, DiagEngine& diag) {
     if (auto* pr = std::get_if<mir::PhysRegOp<X86_64>>(&rm_op)) {
         uint8_t hw = X86_64::reg_info(pr->reg).hw_id;
@@ -212,8 +210,8 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
     }
 
     uint8_t rex = matched->rex_w ? 0x48u : 0x00u;
-    ByteBuf body;
-    std::vector<EncodedReloc> relocs;
+    SmallBytes<16> body;
+    SmallArray<EncodedReloc, 2> relocs;
 
     auto emit_opcodes = [&](uint8_t reg_add = 0) {
         for (uint8_t i = 0; i < matched->opcode_len; ++i) {
@@ -374,14 +372,16 @@ Result<EncodeOutput> encode_inst(const mir::MirInst<X86_64>& inst, DiagEngine& d
     }
 
     // Assemble final prefix + REX + body and adjust relocation offsets
-    ByteBuf final_buf;
-    if (matched->prefix != 0) final_buf.emit_u8(matched->prefix);
-    if (rex != 0) final_buf.emit_u8(rex);
-    uint32_t prefix_len = static_cast<uint32_t>(final_buf.size());
-    final_buf.emit_bytes(body.bytes());
-    for (auto& r : relocs) r.offset += prefix_len;
-
-    return EncodeOutput{std::move(final_buf.vec()), std::move(relocs)};
+    EncodeOutput out;
+    if (matched->prefix != 0) out.bytes.emit_u8(matched->prefix);
+    if (rex != 0) out.bytes.emit_u8(rex);
+    uint32_t prefix_len = static_cast<uint32_t>(out.bytes.size());
+    out.bytes.emit_bytes(body.bytes());
+    for (auto& r : relocs) {
+        r.offset += prefix_len;
+        out.relocs.push_back(r);
+    }
+    return out;
 }
 
 InstEffects compute_effects(const mir::MirInst<X86_64>& inst) {
@@ -465,7 +465,7 @@ InstEffects compute_effects(const mir::MirInst<X86_64>& inst) {
 
     eff.clobbers |= inst.extra_clobbers;
     eff.flags_undef |= inst.extra_flag_clobbers;
-    if (inst.call_meta.has_value()) {
+    if (inst.call_meta != nullptr) {
         eff.clobbers |= inst.call_meta->clobber_mask;
         eff.flags_undef |= inst.call_meta->clobber_flags;
     }
@@ -473,7 +473,7 @@ InstEffects compute_effects(const mir::MirInst<X86_64>& inst) {
 }
 
 std::string print_inst(const mir::MirInst<X86_64>& inst) {
-    std::string out = inst.mnemonic;
+    std::string out(inst.mnemonic);
     for (std::size_t i = 0; i < inst.ops.size(); ++i) {
         out += (i == 0) ? " " : ", ";
         match(

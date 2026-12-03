@@ -6,7 +6,8 @@
 #include "mir/mir.hpp"
 
 #include <format>
-#include <unordered_map>
+#include <string_view>
+#include <vector>
 
 namespace aw::mir {
 
@@ -19,61 +20,70 @@ public:
         for (const auto& fn : mod.functions) {
             if (fn.is_extern || fn.blocks.empty()) continue;
             if ((fn.unchecked_mask & CHK_FLAGS) != 0) continue;
+            // O(1) skip for functions with no bound flag handles!
+            if (!fn.has_flag_handles || fn.flag_names.empty()) continue;
             verify_func(fn, diag);
         }
     }
 
 private:
     struct FlagHandleState {
+        bool present = false;
         arch::FlagMask valid_bits = 0;
         arch::FlagMask producer_undef = 0;
         SourceSpan producer_span{};
         SourceSpan clobber_span{};
-        std::string clobber_mn;
+        std::string_view clobber_mn{};
 
         bool operator==(const FlagHandleState& o) const noexcept {
-            return valid_bits == o.valid_bits && producer_undef == o.producer_undef;
+            return present == o.present && valid_bits == o.valid_bits &&
+                   producer_undef == o.producer_undef;
         }
     };
 
+    // Dense flat array indexed by uint16_t flag_id (zero hash-map / std::string churn!).
     struct FlagState {
         bool valid = false;
-        std::unordered_map<std::string, FlagHandleState> handles;
+        std::vector<FlagHandleState> handles;
         bool operator==(const FlagState& o) const noexcept {
             return valid == o.valid && handles == o.handles;
         }
     };
 
     void verify_func(const MirFunc<Arch>& fn, DiagEngine& diag) {
+        ensure_effects_cache(fn);
+        const std::size_t num_flags = fn.flag_names.size();
+
         FlagState entry;
         entry.valid = true;
+        entry.handles.resize(num_flags);
         FlagState bottom;
+        bottom.handles.resize(num_flags);
 
-        auto transfer_inst = [&](const MirInst<Arch>& inst, FlagState& st, bool emit_diags) {
-            auto eff = inst_effects(inst);
+        auto transfer_inst = [&](std::size_t bi, std::size_t ii, const MirInst<Arch>& inst,
+                                 FlagState& st, bool emit_diags) {
+            const auto& eff = fn.effect(bi, ii);
             bool skip = inst.is_raw_asm || (inst.unchecked_mask & CHK_FLAGS) != 0;
 
-            // Check consumption of a bound flag handle (`je cmp_flags, .equal`) BEFORE updating
-            if (!skip && emit_diags && !inst.flag_in.empty()) {
-                auto it = st.handles.find(inst.flag_in);
-                if (it == st.handles.end()) {
+            if (!skip && emit_diags && inst.flag_in_id != kNoId) {
+                const auto& h = st.handles[inst.flag_in_id];
+                std::string_view fname = fn.flag_names[inst.flag_in_id];
+                if (!h.present) {
                     diag.error(gen::diag_id(gen::DiagCode::E0502), inst.span,
-                               std::format("flag handle '{}' not established on all paths",
-                                           inst.flag_in));
+                               std::format("flag handle '{}' not established on all paths", fname));
                 } else {
-                    const auto& h = it->second;
                     arch::FlagMask needed = eff.flags_read;
                     if ((needed & h.producer_undef) != 0) {
                         diag.error(gen::diag_id(gen::DiagCode::E0503), inst.span,
                                    std::format("instruction '{}' reads flag bit left undefined by '{}'",
-                                               inst.mnemonic, inst.flag_in));
+                                               inst.mnemonic, fname));
                     } else if ((needed & h.valid_bits) != needed) {
                         Diagnostic d;
                         d.code = std::string(gen::diag_id(gen::DiagCode::E0502));
                         d.severity = DiagSeverity::Error;
                         d.message = std::format(
                             "CPU flags bound to '{}' were overwritten before '{}'",
-                            inst.flag_in, inst.mnemonic);
+                            fname, inst.mnemonic);
                         if (inst.span.is_valid()) {
                             d.labels.push_back(DiagLabel{inst.span, "flag handle consumed here", true});
                         }
@@ -89,11 +99,10 @@ private:
                 }
             }
 
-            // Any flag bit written or made undefined invalidates those bits on ALL active handles!
             arch::FlagMask touched = static_cast<arch::FlagMask>(eff.flags_write | eff.flags_undef);
             if (touched != 0) {
-                for (auto& [k, h] : st.handles) {
-                    if ((h.valid_bits & touched) != 0) {
+                for (auto& h : st.handles) {
+                    if (h.present && (h.valid_bits & touched) != 0) {
                         h.valid_bits = static_cast<arch::FlagMask>(h.valid_bits & ~touched);
                         h.clobber_span = inst.span;
                         h.clobber_mn = inst.mnemonic;
@@ -101,45 +110,54 @@ private:
                 }
             }
 
-            // Bind new flag handle (`cmp a, b -> cmp_flags`)
-            if (!inst.flag_out.empty()) {
-                FlagHandleState hs;
+            if (inst.flag_out_id != kNoId) {
+                auto& hs = st.handles[inst.flag_out_id];
+                hs.present = true;
                 hs.valid_bits = eff.flags_write;
                 hs.producer_undef = eff.flags_undef;
                 hs.producer_span = inst.span;
-                st.handles[inst.flag_out] = hs;
+                hs.clobber_span = {};
+                hs.clobber_mn = {};
             }
         };
 
         auto transfer_block = [&](BlockId bid, const FlagState& in_st) -> FlagState {
             FlagState st = in_st;
-            for (const auto& inst : fn.blocks[bid.raw].insts) transfer_inst(inst, st, false);
+            const auto& insts = fn.blocks[bid.raw].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                transfer_inst(bid.raw, ii, insts[ii], st, false);
+            }
             return st;
         };
 
-        auto join = [](const FlagState& a, const FlagState& b) -> FlagState {
+        auto join = [&](const FlagState& a, const FlagState& b) -> FlagState {
             if (!a.valid) return b;
             if (!b.valid) return a;
             FlagState r;
             r.valid = true;
-            for (const auto& [k, ha] : a.handles) {
-                if (auto it = b.handles.find(k); it != b.handles.end()) {
-                    FlagHandleState m = ha;
-                    m.valid_bits = static_cast<arch::FlagMask>(ha.valid_bits & it->second.valid_bits);
-                    m.producer_undef =
-                        static_cast<arch::FlagMask>(ha.producer_undef | it->second.producer_undef);
-                    r.handles[k] = m;
+            r.handles.resize(num_flags);
+            for (std::size_t i = 0; i < num_flags; ++i) {
+                if (a.handles[i].present && b.handles[i].present) {
+                    auto& dst = r.handles[i];
+                    dst = a.handles[i];
+                    dst.valid_bits =
+                        static_cast<arch::FlagMask>(a.handles[i].valid_bits & b.handles[i].valid_bits);
+                    dst.producer_undef = static_cast<arch::FlagMask>(
+                        a.handles[i].producer_undef | b.handles[i].producer_undef);
                 }
             }
             return r;
         };
 
         auto df = solve_forward<Arch>(fn, entry, bottom, transfer_block, join);
-        auto reach = compute_reachable(fn);
+        const auto& reach = get_reachable(fn);
         for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi) {
             if (!reach[bi]) continue;
             FlagState st = df.in[bi];
-            for (const auto& inst : fn.blocks[bi].insts) transfer_inst(inst, st, true);
+            const auto& insts = fn.blocks[bi].insts;
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                transfer_inst(bi, ii, insts[ii], st, true);
+            }
         }
     }
 };

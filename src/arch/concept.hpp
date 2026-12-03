@@ -12,7 +12,7 @@
 
 namespace aw::arch {
 
-using UnitMask = BitSet<256>;
+using UnitMask = BitSet<128>;
 using FlagMask = uint8_t;
 
 struct InstEffects {
@@ -45,9 +45,10 @@ concept TargetArch = requires(std::string_view name, typename A::Reg r) {
     { A::is_pseudo_op(name) } -> std::same_as<bool>;
 };
 
-[[nodiscard]] constexpr UnitMask mask_from_words(const std::array<uint64_t, 4>& w) noexcept {
+[[nodiscard]] constexpr UnitMask mask_from_words(const std::array<uint64_t, 2>& w) noexcept {
     UnitMask m;
-    for (std::size_t i = 0; i < 4; ++i) m.set_word(i, w[i]);
+    m.set_word(0, w[0]);
+    m.set_word(1, w[1]);
     return m;
 }
 

@@ -14,8 +14,90 @@ void ComptimeEval::push_field_var(std::string var_name, ComptimeFieldBinding bin
     field_vars_[std::move(var_name)] = std::move(binding);
 }
 
-void ComptimeEval::pop_field_var(const std::string& var_name) {
-    field_vars_.erase(var_name);
+void ComptimeEval::pop_field_var(std::string_view var_name) {
+    if (auto it = field_vars_.find(var_name); it != field_vars_.end()) {
+        field_vars_.erase(it);
+    }
+}
+
+std::optional<uint64_t> ComptimeEval::eval_sizeof(fe::TypeExprId tid) const {
+    if (!tid.is_valid()) return 0;
+    const auto& node = ast_.types[tid];
+    return match(
+        node.kind,
+        [&](const fe::NamedTypeExpr& n) -> std::optional<uint64_t> {
+            TypeId found = hir_.types.lookup_named(n.name);
+            if (!found.is_valid()) {
+                diag_.error(gen::diag_id(gen::DiagCode::E0200), node.span,
+                            std::format("undefined type '{}'", n.name));
+                return std::nullopt;
+            }
+            return hir_.types.size_of(found);
+        },
+        [&](const fe::GenericTypeExpr& g) -> std::optional<uint64_t> {
+            if (g.name == "ptr" || g.name == "owned" || g.name == "consume" ||
+                g.name == "handler") {
+                return uint64_t{8};
+            }
+            if (g.name == "atomic") return eval_sizeof(g.inner);
+            diag_.error(gen::diag_id(gen::DiagCode::E0200), node.span,
+                        std::format("unknown generic type '{}'", g.name));
+            return std::nullopt;
+        },
+        [&](const fe::ArrayTypeExpr& a) -> std::optional<uint64_t> {
+            auto esz = eval_sizeof(a.elem);
+            if (!esz.has_value()) return std::nullopt;
+            if (!a.length.is_valid()) return uint64_t{0};
+            auto len = eval_int(a.length);
+            if (!len.has_value() || *len < 0) return uint64_t{0};
+            return (*esz) * static_cast<uint64_t>(*len);
+        },
+        [&](const fe::FnTypeExpr&) -> std::optional<uint64_t> { return uint64_t{8}; });
+}
+
+std::optional<uint64_t> ComptimeEval::eval_alignof(fe::TypeExprId tid) const {
+    if (!tid.is_valid()) return 1;
+    const auto& node = ast_.types[tid];
+    return match(
+        node.kind,
+        [&](const fe::NamedTypeExpr& n) -> std::optional<uint64_t> {
+            TypeId found = hir_.types.lookup_named(n.name);
+            if (!found.is_valid()) {
+                diag_.error(gen::diag_id(gen::DiagCode::E0200), node.span,
+                            std::format("undefined type '{}'", n.name));
+                return std::nullopt;
+            }
+            return hir_.types.align_of(found);
+        },
+        [&](const fe::GenericTypeExpr& g) -> std::optional<uint64_t> {
+            if (g.name == "ptr" || g.name == "owned" || g.name == "consume" ||
+                g.name == "handler") {
+                return uint64_t{8};
+            }
+            if (g.name == "atomic") return eval_alignof(g.inner);
+            diag_.error(gen::diag_id(gen::DiagCode::E0200), node.span,
+                        std::format("unknown generic type '{}'", g.name));
+            return std::nullopt;
+        },
+        [&](const fe::ArrayTypeExpr& a) -> std::optional<uint64_t> {
+            return eval_alignof(a.elem);
+        },
+        [&](const fe::FnTypeExpr&) -> std::optional<uint64_t> { return uint64_t{8}; });
+}
+
+const StructType* ComptimeEval::resolve_struct_readonly(fe::TypeExprId tid) const {
+    if (!tid.is_valid()) return nullptr;
+    const auto& node = ast_.types[tid];
+    if (auto* n = std::get_if<fe::NamedTypeExpr>(&node.kind)) {
+        TypeId found = hir_.types.lookup_named(n->name);
+        if (!found.is_valid()) {
+            diag_.error(gen::diag_id(gen::DiagCode::E0200), node.span,
+                        std::format("undefined type '{}'", n->name));
+            return nullptr;
+        }
+        return std::get_if<StructType>(&hir_.types.get(found).kind);
+    }
+    return nullptr;
 }
 
 TypeId ComptimeEval::resolve_type_expr(fe::TypeExprId tid, TypeArena& types) const {
@@ -77,7 +159,7 @@ Result<int64_t> ComptimeEval::eval_int(fe::ExprId eid) const {
             if (e.name == "is_macos") return hir_.target.os == "macos" ? 1 : 0;
             if (e.name == "is_windows") return hir_.target.os == "windows" ? 1 : 0;
 
-            if (auto it = hir_.consts.find(std::string(e.name)); it != hir_.consts.end()) {
+            if (auto it = hir_.consts.find(e.name); it != hir_.consts.end()) {
                 return it->second;
             }
             return unexpected(diag_.error(
@@ -88,9 +170,11 @@ Result<int64_t> ComptimeEval::eval_int(fe::ExprId eid) const {
             // Handle `field_var.offset` / `field_var.size`, `Struct.field`, `Enum.Variant`,
             // `Bitstruct.field.{mask,shift,width}`
             if (auto* base_id = std::get_if<fe::IdentExpr>(&ast_.exprs[e.base].kind)) {
-                if (auto fv = field_vars_.find(std::string(base_id->name)); fv != field_vars_.end()) {
-                    if (e.field == "offset") return static_cast<int64_t>(fv->second.offset);
-                    if (e.field == "size") return static_cast<int64_t>(fv->second.size);
+                if (!field_vars_.empty()) {
+                    if (auto fv = field_vars_.find(base_id->name); fv != field_vars_.end()) {
+                        if (e.field == "offset") return static_cast<int64_t>(fv->second.offset);
+                        if (e.field == "size") return static_cast<int64_t>(fv->second.size);
+                    }
                 }
                 TypeId ty = hir_.types.lookup_named(base_id->name);
                 if (ty.is_valid()) {
@@ -198,23 +282,17 @@ Result<int64_t> ComptimeEval::eval_int(fe::ExprId eid) const {
             return 0;
         },
         [&](const fe::SizeofExpr& e) -> Result<int64_t> {
-            // Read-only lookup for named/primitive types
-            TypeArena copy = hir_.types;
-            TypeId ty = resolve_type_expr(e.type, copy);
-            if (!ty.is_valid()) return unexpected(DiagError{0});
-            return static_cast<int64_t>(copy.size_of(ty));
+            auto sz = eval_sizeof(e.type);
+            if (!sz.has_value()) return unexpected(DiagError{0});
+            return static_cast<int64_t>(*sz);
         },
         [&](const fe::AlignofExpr& e) -> Result<int64_t> {
-            TypeArena copy = hir_.types;
-            TypeId ty = resolve_type_expr(e.type, copy);
-            if (!ty.is_valid()) return unexpected(DiagError{0});
-            return static_cast<int64_t>(copy.align_of(ty));
+            auto al = eval_alignof(e.type);
+            if (!al.has_value()) return unexpected(DiagError{0});
+            return static_cast<int64_t>(*al);
         },
         [&](const fe::OffsetofExpr& e) -> Result<int64_t> {
-            TypeArena copy = hir_.types;
-            TypeId ty = resolve_type_expr(e.type, copy);
-            if (!ty.is_valid()) return unexpected(DiagError{0});
-            auto* st = std::get_if<StructType>(&copy.get(ty).kind);
+            const StructType* st = resolve_struct_readonly(e.type);
             if (!st) {
                 return unexpected(diag_.error(gen::diag_id(gen::DiagCode::E0203), node.span,
                                               "offsetof requires a struct type"));
