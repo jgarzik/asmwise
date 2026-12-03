@@ -153,7 +153,8 @@ two live bindings may not overlap the same physical register.
 
 ## Instruction coverage
 
-The encoders implement a subset of each ISA, listed in `data/isa/*.csv` and checked byte
-for byte against `llvm-mc`. Notable gaps include 128-bit vector loads and stores, and
-AArch64 pre/post-indexed `str`/`ldr` (pre/post-indexed `stp`/`ldp` are supported). An
-unsupported form is a hard error (`E0700`), never a silent mis-encoding.
+The encoders implement a subset of each ISA, listed in `data/isa/*.csv`; `make test-diff`
+compares a set of encodings byte for byte against `llvm-mc`, `nasm` and
+`aarch64-linux-gnu-as`. Notable gaps include 128-bit vector loads and stores, and AArch64
+pre/post-indexed `str`/`ldr` (pre/post-indexed `stp`/`ldp` are supported). Forms outside
+the tables are rejected with `E0700`.
