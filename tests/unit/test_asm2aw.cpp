@@ -1,3 +1,4 @@
+#include "asm2aw/preprocess.hpp"
 #include "asm2aw/translator.hpp"
 #include "core/diag.hpp"
 #include "core/intern.hpp"
@@ -275,4 +276,115 @@ bad_cases:
     AW_CHECK_EQ(tr_multi.stats.insts_translated, 4u);
     AW_REQUIRE(assemble_aw_source<arch::X86_64>(tr_multi.aw_source, gen::ArchKind::X86_64,
                                                 gen::AbiKind::sysv64, err));
+}
+
+AW_TEST(asm2aw, preprocess_expr_and_dialect_macros) {
+    // 1. Constant expression evaluator across Gas/Nasm/Masm/ArmAsm literal forms
+    StringMap<int64_t> consts;
+    consts["BASE"] = 16;
+    consts["SHIFT"] = 3;
+    int64_t val = 0;
+    AW_REQUIRE(asm2aw::eval_const_expr("BASE + (1 << SHIFT) * 2 - 4", consts, asm2aw::ExprSyntax::Gas, val));
+    AW_CHECK_EQ(val, 28);
+    AW_REQUIRE(asm2aw::eval_const_expr("0FFh + $10 + 1010b", consts, asm2aw::ExprSyntax::Nasm, val));
+    AW_CHECK_EQ(val, 0xFF + 0x10 + 10);
+    AW_REQUIRE(asm2aw::eval_const_expr("0100h SHL 1 OR 3", consts, asm2aw::ExprSyntax::Masm, val));
+    AW_CHECK_EQ(val, 0x203);
+    AW_REQUIRE(asm2aw::eval_const_expr("&20 + 2_101", consts, asm2aw::ExprSyntax::ArmAsm, val));
+    AW_CHECK_EQ(val, 0x25);
+    AW_REQUIRE(asm2aw::eval_const_expr("'A' + 1", consts, asm2aw::ExprSyntax::Nasm, val));
+    AW_CHECK_EQ(val, 66);
+    // Division by zero cleanly returns false (no crash/UB)
+    AW_CHECK(!asm2aw::eval_const_expr("10 / 0", consts, asm2aw::ExprSyntax::Gas, val));
+
+    // 2. Zero-copy fast path when source has no directives
+    const char* plain = "foo:\n  mov rax, rdi\n  ret\n";
+    asm2aw::TranslateOptions opts;
+    auto fast = asm2aw::preprocess_source(plain, asm2aw::Dialect::GasIntelX86_64, opts);
+    AW_CHECK(fast.owned_text.empty());
+    AW_CHECK_EQ(fast.text.data(), plain);
+
+    // 3. GAS .macro + .rept + #ifdef + -D override
+    const char* gas_pp = R"(
+.equ STEP, 8
+.macro ADD_STEP reg, val=STEP
+    addq $\val, \reg
+.endm
+#ifdef ENABLE_EXTRA
+.rept 2
+    nop
+.endr
+#endif
+ADD_STEP %rax
+)";
+    opts.defines = {{"ENABLE_EXTRA", "1"}};
+    auto pp_gas = asm2aw::preprocess_source(gas_pp, asm2aw::Dialect::GasAttX86_64, opts);
+    AW_CHECK(pp_gas.text.find("addq $STEP, %rax") != std::string_view::npos);
+    AW_CHECK_EQ(pp_gas.consts["STEP"], 8);
+    AW_CHECK(pp_gas.text.find("nop") != std::string_view::npos);
+    AW_CHECK_EQ(pp_gas.macros_expanded, 1u);
+
+    // 4. NASM %macro + %%local + %rep + %if
+    const char* nasm_pp = R"(
+%assign N 2
+%macro INC_LOOP 1
+%%top:
+    inc %1
+    jnz %%top
+%endmacro
+%if N == 2
+INC_LOOP rax
+%endif
+)";
+    asm2aw::TranslateOptions no_def;
+    auto pp_nasm = asm2aw::preprocess_source(nasm_pp, asm2aw::Dialect::NasmX86_64, no_def);
+    AW_CHECK(pp_nasm.text.find(".Lmac_1_top:") != std::string_view::npos);
+    AW_CHECK(pp_nasm.text.find("inc rax") != std::string_view::npos);
+
+    // 5. MASM MACRO + LOCAL + TEXTEQU + EQU + IFDEF
+    const char* masm_pp = R"(
+FRAME_SZ EQU 32
+ARG1 TEXTEQU <rcx>
+ZERO_IF MACRO reg
+    LOCAL done
+    test reg, reg
+    jz done
+    xor reg, reg
+done:
+ENDM
+IFDEF _WIN64
+ZERO_IF ARG1
+ENDIF
+)";
+    auto pp_masm = asm2aw::preprocess_source(masm_pp, asm2aw::Dialect::MasmX86_64, no_def);
+    AW_CHECK_EQ(pp_masm.consts["frame_sz"], 32);
+    AW_CHECK(pp_masm.text.find("test rcx, rcx") != std::string_view::npos);
+    AW_CHECK(pp_masm.text.find(".Lmac_1_done:") != std::string_view::npos);
+
+    // 6. armasm64 MACRO + EQU + WHILE + :DEF:
+    const char* arm_pp = R"(
+CNT EQU 2
+    MACRO
+$lbl ADD1 $reg
+$lbl
+    add $reg, $reg, #1
+    MEND
+    IF :DEF:_M_ARM64
+my_lbl ADD1 x0
+    ENDIF
+)";
+    auto pp_arm = asm2aw::preprocess_source(arm_pp, asm2aw::Dialect::ArmAsm64, no_def);
+    AW_CHECK_EQ(pp_arm.consts["cnt"], 2);
+    AW_CHECK(pp_arm.text.find("my_lbl") != std::string_view::npos);
+    AW_CHECK(pp_arm.text.find("add x0, x0, #1") != std::string_view::npos);
+
+    // 7. Recursive macro cap must terminate cleanly without hanging or crashing
+    const char* rec = R"(
+.macro BOOM
+    BOOM
+.endm
+BOOM
+)";
+    auto pp_rec = asm2aw::preprocess_source(rec, asm2aw::Dialect::GasAttX86_64, no_def);
+    AW_CHECK(pp_rec.macros_expanded <= 64u);
 }
