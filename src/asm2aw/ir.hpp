@@ -147,6 +147,8 @@ struct TranslateOptions {
     bool strict = false;
     std::string source_name;
     std::vector<std::pair<std::string, std::string>> defines;
+    std::vector<std::string> undefines;
+    std::vector<std::string> include_dirs;
 };
 
 struct TranslateStats {

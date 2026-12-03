@@ -52,13 +52,15 @@ struct TargetTriple {
         if (s == "x86_64-macos-macho" || s == "x86_64-macos") {
             return TargetTriple{gen::ArchKind::X86_64, "macos", obj::ObjectFormat::MachO64, gen::AbiKind::sysv64};
         }
-        if (s == "aarch64-macos-macho" || s == "aarch64-macos" || s == "arm64-macos") {
+        if (s == "aarch64-macos-macho" || s == "aarch64-macos" ||
+            s == "arm64-macos" || s == "arm64-macos-macho") {
             return TargetTriple{gen::ArchKind::AArch64, "macos", obj::ObjectFormat::MachO64, gen::AbiKind::apple_arm64};
         }
         if (s == "x86_64-windows-coff" || s == "x86_64-windows") {
             return TargetTriple{gen::ArchKind::X86_64, "windows", obj::ObjectFormat::COFF64, gen::AbiKind::win64};
         }
-        if (s == "aarch64-windows-coff" || s == "aarch64-windows") {
+        if (s == "aarch64-windows-coff" || s == "aarch64-windows" ||
+            s == "arm64-windows" || s == "arm64-windows-coff") {
             return TargetTriple{gen::ArchKind::AArch64, "windows", obj::ObjectFormat::COFF64, gen::AbiKind::win_arm64};
         }
         return std::nullopt;

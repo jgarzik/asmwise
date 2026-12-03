@@ -3,6 +3,7 @@
 #include "core/diag.hpp"
 #include "core/intern.hpp"
 #include "core/source.hpp"
+#include "driver/cli.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/loader.hpp"
 #include "frontend/parser.hpp"
@@ -11,6 +12,9 @@
 #include "mir/lower.hpp"
 #include "sema/resolver.hpp"
 #include "tests/test_harness.hpp"
+
+#include <filesystem>
+#include <fstream>
 
 using namespace aw;
 
@@ -984,4 +988,166 @@ END
     AW_CHECK_EQ(tr_ms.stats.insts_translated, 4u);
     AW_CHECK_EQ(tr_ms.stats.insts_skipped, 1u);  // rep bsf
     AW_CHECK(tr_ms.aw_source.find("[rbp + 8]") != std::string::npos);
+}
+
+AW_TEST(asm2aw, preprocess_includes_and_undefines) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / "asmwise_inc_unit_test";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "inc", ec);
+
+    {
+        std::ofstream f(tmp / "inc" / "defs.inc");
+        f << "%define INC_VAL 33\n%macro BUMP 1\n  add %1, INC_VAL\n%endmacro\n";
+    }
+    {
+        std::ofstream f(tmp / "inc" / "gas_hdr.h");
+        f << "#define GAS_CONST 19\n";
+    }
+    {
+        // Self-including cycle must terminate cleanly at kMaxIncludeDepth
+        std::ofstream f(tmp / "inc" / "cycle.inc");
+        f << "%include \"cycle.inc\"\n";
+    }
+
+    // 1. NASM `%include` via `-I`
+    asm2aw::TranslateOptions nopts;
+    nopts.dialect = asm2aw::Dialect::NasmX86_64;
+    nopts.include_dirs.push_back((tmp / "inc").string());
+    const char* nasm_src = R"(
+bits 64
+%include "defs.inc"
+section .text
+global inc_fn
+inc_fn:
+    mov rax, rdi
+    BUMP rax
+    ret
+)";
+    auto tr_n = asm2aw::translate(nasm_src, nopts);
+    AW_REQUIRE(tr_n.ok);
+    AW_CHECK_EQ(tr_n.stats.insts_skipped, 0u);
+    AW_CHECK(tr_n.aw_source.find("add rax, 33") != std::string::npos);
+
+    // 2. GAS `#include` + missing `<sys/nonexistent.h>` clean skip + `-U__ELF__`
+    asm2aw::TranslateOptions gopts;
+    gopts.dialect = asm2aw::Dialect::GasAttX86_64;
+    gopts.include_dirs.push_back((tmp / "inc").string());
+    gopts.undefines.push_back("__ELF__");
+    const char* gas_src = R"(
+#include <sys/nonexistent_header_xyz.h>
+#include "gas_hdr.h"
+    .text
+    .globl inc_gas
+inc_gas:
+#ifdef __ELF__
+    subq $99, %rax
+#else
+    addq $GAS_CONST, %rax
+#endif
+    retq
+)";
+    auto tr_g = asm2aw::translate(gas_src, gopts);
+    AW_REQUIRE(tr_g.ok);
+    AW_CHECK_EQ(tr_g.stats.insts_skipped, 0u);
+    AW_CHECK(tr_g.aw_source.find("add rax, 19") != std::string::npos);
+    AW_CHECK(tr_g.aw_source.find("sub rax, 99") == std::string::npos);
+
+    // 3. Cyclic include terminates cleanly without hanging or crashing
+    auto pp_cyc = asm2aw::preprocess_source("%include \"cycle.inc\"\nnop\n",
+                                            asm2aw::Dialect::NasmX86_64, nopts);
+    AW_CHECK(pp_cyc.text.find("nop") != std::string_view::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
+AW_TEST(asm2aw, os_as_cli_flags_and_dropin_assembly) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / "asmwise_as_cli_test";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "inc", ec);
+
+    auto run_argv = [](std::initializer_list<std::string> args) {
+        std::vector<std::string> storage(args);
+        std::vector<char*> ptrs;
+        ptrs.reserve(storage.size());
+        for (auto& s : storage) ptrs.push_back(s.data());
+        return driver::run_cli(static_cast<int>(ptrs.size()), ptrs.data());
+    };
+
+    // 1. Version & 32-bit rejection
+    AW_CHECK_EQ(run_argv({"asmwise", "--version"}), 0);
+    AW_CHECK_EQ(run_argv({"asmwise", "-V"}), 0);
+    AW_CHECK_EQ(run_argv({"asmwise", "--32"}), 2);
+    AW_CHECK_EQ(run_argv({"asmwise", "-arch", "i386"}), 2);
+
+    // 2. GNU `as` drop-in assembly of a `.S` file with standard OS `as` flags
+    {
+        std::ofstream h(tmp / "inc" / "mydefs.h");
+        h << "#define BONUS 5\n";
+        std::ofstream s(tmp / "hello.S");
+        s << "#include \"mydefs.h\"\n"
+             ".text\n"
+             ".globl add_vals\n"
+             "add_vals:\n"
+             "  movq %rdi, %rax\n"
+             "  addq $STEP, %rax\n"
+             "  addq $BONUS, %rax\n"
+             "  retq\n";
+    }
+    fs::path out_o = tmp / "hello.o";
+    int rc = run_argv({
+        "as", "--64", "-g", "--gdwarf-5", "--noexecstack", "-march=x86-64",
+        "-mtune=generic", "-Qy", "-L", "-f", "--defsym", "STEP=12",
+        "-I" + (tmp / "inc").string(),
+        "-o" + out_o.string(),
+        (tmp / "hello.S").string(),
+    });
+    AW_CHECK_EQ(rc, 0);
+    AW_CHECK(fs::is_regular_file(out_o, ec) && fs::file_size(out_o, ec) > 0);
+
+    // 3. Drop-in assembly of NASM `.nasm`, MASM `.asm`, and AArch64 `.s` (`-arch arm64`)
+    {
+        std::ofstream nf(tmp / "demo.nasm");
+        nf << "bits 64\nsection .text\nglobal n_fn\nn_fn:\n  mov rax, rdi\n  ret\n";
+        std::ofstream mf(tmp / "win.asm");
+        mf << "_TEXT SEGMENT 'CODE'\nPUBLIC w_fn\nw_fn PROC\n  mov rax, rcx\n  ret\nw_fn ENDP\n_TEXT ENDS\nEND\n";
+        std::ofstream af(tmp / "arm.s");
+        af << ".text\n.globl a_fn\na_fn:\n  add x0, x0, x1\n  ret\n";
+    }
+    AW_CHECK_EQ(run_argv({"asmwise", "-o", (tmp / "demo.o").string(), (tmp / "demo.nasm").string()}), 0);
+    AW_CHECK(fs::is_regular_file(tmp / "demo.o", ec) && fs::file_size(tmp / "demo.o", ec) > 0);
+
+    AW_CHECK_EQ(run_argv({"asmwise", "-o", (tmp / "win.obj").string(), (tmp / "win.asm").string()}), 0);
+    AW_CHECK(fs::is_regular_file(tmp / "win.obj", ec) && fs::file_size(tmp / "win.obj", ec) > 0);
+
+    AW_CHECK_EQ(run_argv({"asmwise", "-arch", "arm64", "-o", (tmp / "arm.o").string(),
+                          (tmp / "arm.s").string()}), 0);
+    AW_CHECK(fs::is_regular_file(tmp / "arm.o", ec) && fs::file_size(tmp / "arm.o", ec) > 0);
+
+    // 4. `--fatal-warnings` promotes W0001 partial-register warning to exit code 1; `-W` suppresses (even with --fatal-warnings)
+    {
+        std::ofstream wf(tmp / "warn.aw");
+        wf << "pub fn w() abi(sysv64) unchecked(all) {\n    mov al, 7\n    ret\n}\n";
+    }
+    AW_CHECK_EQ(run_argv({"asmwise", "--target=x86_64-linux-elf", "--fatal-warnings", "--check",
+                          (tmp / "warn.aw").string()}), 1);
+    AW_CHECK_EQ(run_argv({"asmwise", "--target=x86_64-linux-elf", "-W", "--fatal-warnings", "--check",
+                          (tmp / "warn.aw").string()}), 0);
+
+    // 5. Directory input cleanly errors (never attempts 8 EiB resize), bare `-D` never steals `-march=...`,
+    //    and `-arch arm64` hints AArch64 even on tie-scoring minimal input (`sub x2, x3, x4; ret`)
+    AW_CHECK(run_argv({"asmwise", "--check-syntax", tmp.string()}) != 0);
+    AW_CHECK_EQ(run_argv({"as", "-D", "-march=x86-64", "-o", (tmp / "d_ok.o").string(),
+                          (tmp / "demo.nasm").string()}), 0);
+    {
+        std::ofstream min_arm(tmp / "min_arm.s");
+        min_arm << "foo:\n  sub x2, x3, x4\n  ret\n";
+    }
+    AW_CHECK_EQ(run_argv({"asmwise", "-arch", "arm64", "-o", (tmp / "min_arm.o").string(),
+                          (tmp / "min_arm.s").string()}), 0);
+
+    fs::remove_all(tmp, ec);
 }
