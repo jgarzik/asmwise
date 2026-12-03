@@ -74,7 +74,7 @@ ASM2AW_BIN := $(BIN_DIR)/asm2aw$(EXE_EXT)
 
 ALL_DEPS := $(LIB_OBJS:.o=.d) $(DRIVER_OBJ:.o=.d) $(ASM2AW_OBJ:.o=.d) $(UNIT_OBJS:.o=.d)
 
-.PHONY: all clean codegen test test-unit test-diag test-diff test-e2e test-coverage test-spec heavy-gate bench
+.PHONY: all clean codegen test test-unit test-diag test-diff test-e2e test-coverage test-spec heavy-gate bench site-dev site-check site-build site-deploy-dry
 
 all: codegen $(UNIT_BIN) $(if $(DRIVER_SRC),$(CLI_BIN),) $(if $(ASM2AW_SRC),$(ASM2AW_BIN),)
 
@@ -173,5 +173,17 @@ heavy-gate:
 
 clean:
 	rm -rf build
+
+site-dev:
+	npm --prefix site run dev
+
+site-check:
+	npm --prefix site run check
+
+site-build:
+	npm --prefix site run build
+
+site-deploy-dry:
+	$(PYTHON) site/scripts/deploy.py --dry-run
 
 -include $(ALL_DEPS)
